@@ -242,8 +242,51 @@ class PolicyEngineTests(TestCase):
         )
         result = self.engine.evaluate(context, request)
         # Write is not a read-only tool, so it gets ASK by default
-        # (deterministic engine doesn't auto-allow writes)
+        # (deterministic engine doesn't auto-allow writes without authorization evidence)
         self.assertIn(result.decision, (PolicyDecision.ASK, PolicyDecision.DENY))
+
+    def test_write_authorized_owned_allowed(self):
+        context = PolicyContext(
+            agent_id="agent-123",
+            session_id="session-456",
+            provider_session_id="prov-sess-789",
+            provider="freellmapi",
+            adapter_id="claude-code",
+            task_id="task-abc",
+            attempt_id="attempt-def",
+            workspace_root="/workspace",
+            owned_paths=("src",),
+            network_access="loopback",
+            execution_policy_mode="writable",
+            delegation_id=None,
+            authorization_evidence=("task_objective_authorized",),
+        )
+        request = ToolCallRequest(
+            tool_use_id="tu-1",
+            tool_name="Write",
+            tool_input={"file_path": "/workspace/src/new.py"},
+            timestamp="2026-01-01T00:00:00Z",
+        )
+        result = self.engine.evaluate(context, request)
+        self.assertEqual(result.decision, PolicyDecision.ALLOW)
+        self.assertEqual(result.matched_rule, "authorized_owned_write")
+
+    def test_builder_identity_without_authorization_cannot_allow_native_write(self):
+        context = PolicyContext(
+            agent_id="builder", session_id="session-456", provider_session_id=None,
+            provider="freellmapi", adapter_id="claude-code", task_id="task-abc",
+            attempt_id="attempt-def", workspace_root="/workspace",
+            owned_paths=("src",), network_access="loopback",
+            execution_policy_mode="writable", delegation_id=None,
+            authorization_evidence=(),
+        )
+        request = ToolCallRequest(
+            tool_use_id="tu-1", tool_name="Write",
+            tool_input={"file_path": "/workspace/src/new.py"},
+            timestamp="2026-01-01T00:00:00Z",
+        )
+        result = self.engine.evaluate(context, request)
+        self.assertNotEqual(result.decision, PolicyDecision.ALLOW)
 
     def test_task_tool_escalated(self):
         request = ToolCallRequest(

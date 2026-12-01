@@ -100,7 +100,14 @@ def parse_config(source: str) -> DiamondConfig:
             raise ConfigError("config source must be at most 1 MiB of UTF-8 text")
         data = exact_keys(tomllib.loads(source), {"schema_version", "project_name", "controller", "providers", "roles"}, "config")
         controller_data = data["controller"]
-        # Extract optional fields with defaults
+        if not isinstance(controller_data, dict):
+            raise ValidationError("controller must be a table")
+        allowed_controller_keys = {
+            "max_workers", "task_timeout_seconds", "correction_round_limit",
+            "approval_expiry_sweep_interval_seconds", "watchdog_evaluation_interval_seconds",
+        }
+        if not set(controller_data.keys()).issubset(allowed_controller_keys):
+            raise ValidationError("unknown controller settings")
         controller_kwargs = {
             "max_workers": controller_data.get("max_workers", 2),
             "task_timeout_seconds": controller_data.get("task_timeout_seconds", 900),

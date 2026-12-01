@@ -203,6 +203,54 @@ Autonomy stops when it reaches its step budget, exceeds its failure budget,
 receives a durable stop request, encounters an unavailable provider, detects a
 workspace conflict, or reaches a blocked/quarantined workflow.
 
+## Continuous learning and Hermes comparison
+
+The upstream review used Hermes Agent commit `0922303631b7ee4ae9a1c3512eab8002da153888`.
+Diamond already discovers recurring failures from retained evidence and can test
+source changes in checkpoints. Its independent delivery review, exact-candidate
+publication, and rollback remain the source-change path. The learning commands
+add reusable project context alongside that path.
+
+| Area | Hermes Agent | Diamond |
+| --- | --- | --- |
+| Durable memory | Bounded project/environment and user notes, with staged writes available. [Memory store](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/tools/memory_tool_store.py) | Project-scoped `memory` and `preference` entries. Drafts require approval. Reviewed entries fit a bounded prompt budget. |
+| Skill creation and correction | `/learn`, foreground edits, and background review produce and revise skills. Skills can include supporting files. [Learn prompt](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/agent/learn_prompt.py) · [Skill manager](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/tools/skill_manager_tool.py) | Stage a procedure from text or a file. An opted-in Builder or Debugger can supply one new or revised draft after a verified step. Diamond captures the verification evidence ID and requires operator approval. |
+| Review cadence | End-of-turn review is driven by configurable turn and tool-iteration counters, with an explicit `/refine` path. [Review signals](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/agent/review_signals.py) · [Background review](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/agent/background_review.py) | Opt in per workflow step or run a local evidence review with `learning refine` or `daily-improve analyze --stage-learning`. The evidence pass requires recurring failures with later passing tests across multiple recorded lineages. |
+| Recall | FTS5 discovery, browsing and scrolling through sessions. The pinned tool returns stored messages. [Session search](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/tools/session_search_tool.py) | `learning recall` searches approved entries and summaries from up to 250 recent evidence rows. It returns outcome summaries and evidence IDs. Raw transcripts and tool output stay in their original stores. |
+| Skill maintenance | Counts views, uses and patches. The curator can mark stale entries, archive them, and propose consolidations. The skill ledger supports rollback. [Curator](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/agent/curator.py) · [Skill ledger](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/tools/skill_ledger.py) | Diamond counts inclusion in launched attempts. `curate` previews stale, archive and overlap candidates. `curate --apply` archives eligible items. `consolidate` stages a new skill using reviewed source revisions. Entries support pinning, locking, restoring and staging a rollback. |
+| Learning history | Journey views show accumulated skills and memory. [Learning graph](https://github.com/NousResearch/hermes-agent/blob/0922303631b7ee4ae9a1c3512eab8002da153888/agent/learning_graph.py) | `learning pending`, `history` and `journey` show drafts, decisions and revisions in the CLI. |
+
+Diamond stores learning records in `learning.sqlite3` under the selected state
+directory. The existing execution ledger requires no migration for this feature.
+The scope follows `--project`. Approved entries are advisory in opted-in workflow
+prompts. They carry no tool capabilities, and a verified source-change candidate
+still needs independent acceptance before publication. Use `--use-learning` when
+the approved project context can be shared with the routed provider.
+
+```bash
+./scripts/diamond.sh learning propose transaction-check --kind skill \
+  --title 'Check SQLite transaction recovery' \
+  --body 'When changing the transaction boundary, run the existing recovery test.' \
+  --command-id stage-transaction-check
+./scripts/diamond.sh learning pending
+./scripts/diamond.sh learning approve transaction-check --expected-revision 1 \
+  --command-id approve-transaction-check
+./scripts/diamond.sh learning context 'Verify SQLite transaction recovery'
+./scripts/diamond.sh workflow run WORKFLOW_ID --expected-revision 1 --use-learning
+./scripts/diamond.sh self-improve run IMPROVEMENT_ID --expected-revision 1 --use-learning
+./scripts/diamond.sh learning recall 'transaction recovery'
+./scripts/diamond.sh learning refine
+./scripts/diamond.sh learning curate
+./scripts/diamond.sh learning journey
+```
+
+Remaining Hermes-specific capabilities include conversational background forks,
+full chat transcript search, skill bundles with supporting files, a visual
+learning journey, and optional external memory backends such as Honcho. The
+separate Nous Self-Evolution optimizer and Hermes's offline evaluation harnesses
+were outside the runtime integration. Diamond's existing trial accounting remains
+available for explicit evaluation. [Memory providers](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory-providers) · [Self-Evolution](https://github.com/NousResearch/hermes-agent-self-evolution) · [Offline evaluations](https://github.com/NousResearch/hermes-agent/tree/0922303631b7ee4ae9a1c3512eab8002da153888/evals)
+
 ## Hallucination-resistance model
 
 Diamond does not treat provider prose as proof. The controller verifies:

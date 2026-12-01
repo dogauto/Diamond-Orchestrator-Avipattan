@@ -1,7 +1,10 @@
 """Human-operated gateway diagnostics, separate from workflow execution."""
 
 import argparse
+import asyncio
 import os
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from .config import DiamondConfig
@@ -28,13 +31,26 @@ def register(commands: Any) -> None:
     test.add_argument("--model")
     test.add_argument("--prompt", help="optional diagnostic prompt; never sends project files")
     test.add_argument("--confirm", action="store_true", help="allow one live model request, possibly billable")
+    response = actions.add_parser("response-diagnostic", help="one supervised response-only Claude/FreeLLMAPI attempt")
+    response.add_argument("name", choices=("freellmapi",))
+    response.add_argument("--deadline", type=int, default=60, help="one attempt deadline, 1..60 seconds")
+    response.add_argument("--confirm", action="store_true", help="confirm one possibly billable live invocation")
     for command in (models, test):
         command.add_argument("--timeout", type=float, default=10.0, help="wall-clock request deadline, up to 30 seconds")
-    for command in (listing, configure, models, test):
+    for command in (listing, configure, models, test, response):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
 
 def provider_command(args: argparse.Namespace, paths: ProjectPaths, config: DiamondConfig) -> tuple[dict[str, Any], int]:
+    if args.provider_command == "response-diagnostic":
+        from .provider_diagnostic import run_response_diagnostic
+        from .store import EventStore
+        if not args.confirm:
+            return {"status": "BLOCKED", "reason": "one live diagnostic requires explicit operator confirmation"}, 1
+        with tempfile.TemporaryDirectory(prefix="diamond-provider-diagnostic-") as directory:
+            result = asyncio.run(run_response_diagnostic(EventStore(paths.database), config, paths.config,
+                Path(directory).resolve(), deadline=args.deadline, authorized=True))
+        return result, 0 if result["status"] == "PASS" else 1
     gateway_path = paths.state / "freellmapi.json"
     if args.provider_command == "list":
         local = [{"provider": name.value, "status": "enabled" if entry.enabled else "disabled",

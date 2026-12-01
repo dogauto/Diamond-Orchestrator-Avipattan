@@ -12,10 +12,12 @@ from unittest.mock import patch
 from diamond.cli import main
 from diamond.diagnostics import ProbeResult
 from diamond.domain import Provider
-from diamond.errors import ExecutionGuardError
+from diamond.errors import ConflictError, ExecutionGuardError
+from diamond.learning import LearningStore
 from diamond.self_improve import publish_verified_changes
 from diamond.store import EventStore
 from diamond.delivery import run_stage
+from diamond.workflow import run_step
 import test_delivery
 from support import ProjectCase, ROOT
 
@@ -70,6 +72,38 @@ print(json.dumps({'result':json.dumps({'files':files,'summary':'value fix'}),'se
         self.assertEqual(result["workflow"]["status"], "VERIFIED")
         self.assertEqual(self.source.read_text(), "value = 1\n")
         self.assertNotIn("applied_to_project", result)
+
+    def test_opted_in_run_reuses_approved_context_and_stages_verified_lesson(self):
+        learning = LearningStore(self.state, self.project)
+        learning.propose("value-check", "skill", "Value check", "Confirm the expected value in the trusted test.", "learn")
+        learning.change("value-check", "approve", "approve", expected=1)
+        builder = self.fake_executable("learning-builder", """import sys,json
+data=json.loads(sys.argv[-1].split('\\n',1)[1])
+assert [item['name'] for item in data['learned_context']] == ['value-check']
+files=[{'relative_path':f['relative_path'],'base_sha256':f['base_sha256'],'content':'value = 2\\n'} for f in data['owned_files']]
+lesson={'name':'value-check','kind':'skill','title':'Value check','body':'Confirm the value with the trusted assertion.'}
+response={'files':files,'summary':'value fix','learning_proposal':lesson}
+print(json.dumps({'result':json.dumps(response),'session_id':'isolated-builder'}))
+""")
+        probe = ProbeResult(Provider.CLAUDE, "available", str(builder), "fake-only", 0)
+        with patch("diamond.workflow_cli.probe_version", return_value=probe):
+            result = self.command("run", self.workflow_id, "--expected-revision", "1", "--use-learning")
+        self.assertEqual(result["workflow"]["status"], "VERIFIED")
+        self.assertEqual(result["learning"]["staged"], {"name": "value-check", "revision": 3})
+        entry, = learning.list()
+        self.assertEqual(entry["uses"], 1)
+        self.assertIn("trusted test", entry["approved"]["body"])
+        attempt = result["workflow"]["active_task_id"]
+        evidence, = [item for item in self.ledger.evidence(attempt) if item.kind == "workflow_verification"]
+        self.assertEqual(entry["draft"]["references"], [evidence.evidence_id])
+        self.assertEqual(self.ledger.get(attempt).spec.allowed_skills, ())
+        self.assertEqual(self.source.read_text(), "value = 1\n")
+
+    def test_another_project_cannot_supply_learning_for_a_checkpoint(self):
+        learning = LearningStore(self.state, self.base.resolve())
+        with self.assertRaisesRegex(ConflictError, "different project"):
+            asyncio.run(run_step(self.ledger, self.workflow_id, 1, self.config_digest, str(self.builder), learning=learning))
+        self.assertEqual(self.command("status", self.workflow_id)["workflow"]["status"], "CREATED")
 
     def test_unreviewed_low_level_publication_is_rejected(self):
         with self.assertRaises(ExecutionGuardError):

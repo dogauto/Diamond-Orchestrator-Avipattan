@@ -30,15 +30,42 @@ class ContractTests(ProjectCase):
 
     def test_config_valid_and_frozen_routing(self) -> None:
         config = parse_config(CONFIG_TEXT)
-        self.assertEqual(config.controller, ControllerConfig(2, 900, 2))
-        self.assertEqual(config.resolve_provider(Role.BUILDER), Provider.CLAUDE)
-        self.assertEqual(config.resolve_provider(Role.BUILDER, Provider.CODEX), Provider.CODEX)
+        self.assertEqual(config.controller, ControllerConfig(2, 900, 2, 60, 60))
+        self.assertEqual(config.resolve_provider(Role.BUILDER), Provider.FREELLMAPI)
+        with self.assertRaises(ValidationError):
+            config.resolve_provider(Role.BUILDER, Provider.CODEX)
         providers, roles = dict(config.providers), dict(config.roles)
         copied = DiamondConfig(1, "test", config.controller, providers, roles)
         roles[Role.BUILDER] = Provider.CODEX
-        self.assertEqual(copied.roles[Role.BUILDER], Provider.CLAUDE)
+        self.assertEqual(copied.roles[Role.BUILDER], Provider.FREELLMAPI)
         with self.assertRaises(TypeError):
             copied.providers[Provider.GEMINI] = ProviderConfig("different", True)
+
+    def test_freellmapi_routing_policy_and_fallbacks(self) -> None:
+        from diamond.routing import load_routing_policy
+        from diamond.claude_code_adapter import ClaudeCodeAdapter
+        config = parse_config(CONFIG_TEXT)
+        # All 9 roles resolve to freellmapi
+        for role in Role:
+            self.assertEqual(config.resolve_provider(role), Provider.FREELLMAPI)
+        # Adapter is claude-code and provider is freellmapi
+        adapter = ClaudeCodeAdapter()
+        self.assertEqual(adapter.adapter_id, "claude-code")
+        self.assertEqual(adapter.get_capabilities().provider_id, "freellmapi")
+        # Routing policy: all roles have freellmapi as primary, no disabled fallbacks
+        policy = load_routing_policy(config)
+        for role in Role:
+            rule = policy.rules[role]
+            self.assertEqual(rule.primary, Provider.FREELLMAPI)
+            for fallback in rule.fallbacks:
+                self.assertTrue(config.providers[fallback].enabled)
+            self.assertEqual(rule.fallbacks, ())
+        # Explicit disallowed provider overrides are rejected
+        disabled = (Provider.CLAUDE, Provider.CODEX, Provider.GEMINI,
+                    Provider.ANTIGRAVITY, Provider.OMNIRUSH, Provider.COPILOT)
+        for provider in disabled:
+            with self.assertRaises(ValidationError):
+                config.resolve_provider(Role.BUILDER, provider)
 
     def test_config_rejects_malformed_missing_extra_and_invalid_values(self) -> None:
         mutations = [
@@ -53,17 +80,17 @@ class ContractTests(ProjectCase):
             CONFIG_TEXT.replace("correction_round_limit = 2", "correction_round_limit = -1"),
             CONFIG_TEXT.replace("correction_round_limit = 2", "correction_round_limit = 101"),
             CONFIG_TEXT.replace("correction_round_limit = 2", "correction_round_limit = false"),
-            CONFIG_TEXT.replace("max_workers = 2\n", ""),
+            CONFIG_TEXT.replace("max_workers = 2", "max_workers = 0"),
             CONFIG_TEXT.replace("max_workers = 2", "max_workers = 2\nextra = 1"),
             'credential = "synthetic-test-value"\n' + CONFIG_TEXT,
-            CONFIG_TEXT.replace('planner = "antigravity"', 'planner = "unknown"'),
-            CONFIG_TEXT.replace('planner = "antigravity"', 'controller = "antigravity"'),
+            CONFIG_TEXT.replace('planner = "freellmapi"', 'planner = "unknown"'),
+            CONFIG_TEXT.replace('planner = "freellmapi"', 'controller = "freellmapi"'),
             CONFIG_TEXT.replace('[providers.gemini]', '[providers.unknown]'),
             CONFIG_TEXT.replace('executable = "gemini"', 'executable = ""'),
             CONFIG_TEXT.replace('executable = "gemini"', 'executable = "./gemini"'),
             CONFIG_TEXT.replace('enabled = true', 'enabled = "true"', 1),
-            CONFIG_TEXT.replace('[providers.antigravity]\nexecutable = "agy"\nenabled = true',
-                                '[providers.antigravity]\nexecutable = "agy"\nenabled = false'),
+            CONFIG_TEXT.replace('[providers.freellmapi]\nexecutable = "/Users/avipattan/.local/bin/claude"\nenabled = true',
+                                '[providers.freellmapi]\nexecutable = "/Users/avipattan/.local/bin/claude"\nenabled = false'),
             CONFIG_TEXT.replace('executable = "gemini"\n', ''),
         ]
         for source in mutations:
@@ -71,12 +98,12 @@ class ContractTests(ProjectCase):
                 parse_config(source)
 
     def test_disabled_explicit_provider_rejected_without_probe(self) -> None:
-        source = CONFIG_TEXT.replace('enabled = true', 'enabled = false', 1)
-        source = source.replace('planner = "gemini"', 'planner = "claude"').replace('researcher = "gemini"', 'researcher = "claude"')
-        config = parse_config(source)
+        config = parse_config(CONFIG_TEXT)
         with patch("subprocess.Popen", side_effect=AssertionError("provider execution forbidden")):
             with self.assertRaises(ValidationError):
                 config.resolve_provider(Role.BUILDER, Provider.GEMINI)
+            with self.assertRaises(ValidationError):
+                config.resolve_provider(Role.BUILDER, Provider.CODEX)
 
     def test_direct_dataclass_validation(self) -> None:
         invalid_specs = [
@@ -135,3 +162,39 @@ class ContractTests(ProjectCase):
             TaskSpec.from_dict(dict(spec.to_dict(), extra="rejected"))
         with self.assertRaises(ValidationError):
             TaskSnapshot.from_dict(dict(snapshot.to_dict(), revision=True))
+
+    def test_controller_omitted_settings_receive_defaults(self) -> None:
+        """Omitted optional controller settings in config TOML receive their documented defaults."""
+        import re
+        # Case 1: All controller settings omitted ([controller] with no keys)
+        empty_controller_toml = re.sub(
+            r"\[controller\][^\[]*",
+            "[controller]\n",
+            CONFIG_TEXT,
+        )
+        config1 = parse_config(empty_controller_toml)
+        self.assertEqual(config1.controller.max_workers, 2)
+        self.assertEqual(config1.controller.task_timeout_seconds, 900)
+        self.assertEqual(config1.controller.correction_round_limit, 2)
+        self.assertEqual(config1.controller.approval_expiry_sweep_interval_seconds, 60)
+        self.assertEqual(config1.controller.watchdog_evaluation_interval_seconds, 60)
+        self.assertEqual(config1.controller, ControllerConfig(2, 900, 2, 60, 60))
+
+        # Case 2: Only partial settings specified (e.g. max_workers = 4)
+        partial_controller_toml = re.sub(
+            r"\[controller\][^\[]*",
+            "[controller]\nmax_workers = 4\n",
+            CONFIG_TEXT,
+        )
+        config2 = parse_config(partial_controller_toml)
+        self.assertEqual(config2.controller.max_workers, 4)
+        self.assertEqual(config2.controller.task_timeout_seconds, 900)
+        self.assertEqual(config2.controller.correction_round_limit, 2)
+        self.assertEqual(config2.controller.approval_expiry_sweep_interval_seconds, 60)
+        self.assertEqual(config2.controller.watchdog_evaluation_interval_seconds, 60)
+
+        # Case 3: ControllerConfig.with_defaults() receives documented defaults
+        default_ctrl = ControllerConfig.with_defaults()
+        self.assertEqual(default_ctrl, ControllerConfig(2, 900, 2, 60, 60))
+        custom_ctrl = ControllerConfig.with_defaults(max_workers=8, task_timeout_seconds=1200)
+        self.assertEqual(custom_ctrl, ControllerConfig(8, 1200, 2, 60, 60))

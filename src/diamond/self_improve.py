@@ -45,6 +45,9 @@ PROTECTED_PATHS = (
     Path("src/diamond/agent_compiler.py"),
     Path("src/diamond/profile_cli.py"),
     Path("src/diamond/trial_design.py"),
+    Path("src/diamond/learning.py"),
+    Path("src/diamond/learning_cli.py"),
+    Path("src/diamond/learning_recall.py"),
 )
 
 

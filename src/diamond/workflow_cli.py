@@ -9,7 +9,8 @@ from uuid import NAMESPACE_URL, uuid5
 from .config import DiamondConfig
 from .diagnostics import probe_version
 from .domain import Role
-from .errors import ValidationError
+from .errors import StorageError, ValidationError
+from .learning import LearningStore
 from .store import EventStore
 from .workflow import run_step
 from .workflow_contracts import TestCommand, WorkflowSpec, WorkflowStatus
@@ -50,7 +51,7 @@ def protect_inputs(spec: WorkflowSpec, config_path: Path, config: DiamondConfig)
 
 
 def workflow_command(args: argparse.Namespace, config_path: Path, config: DiamondConfig,
-                     ledger: EventStore) -> tuple[dict[str, Any], int]:
+                     ledger: EventStore, *, learning: LearningStore | None = None) -> tuple[dict[str, Any], int]:
     workflows = WorkflowStore(ledger)
     config_digest = hashlib.sha256(config_path.read_bytes()).hexdigest()
     if args.workflow_command == "create":
@@ -71,10 +72,14 @@ def workflow_command(args: argparse.Namespace, config_path: Path, config: Diamon
             raise ValidationError("workflow requires an existing workspace and valid trusted test JSON") from exc
         if ledger.database.is_relative_to(root):
             raise ValidationError("workflow ledger must be outside the editable workspace")
+        requested_deadline = getattr(args, "deadline", None)
+        deadline = requested_deadline if requested_deadline is not None else min(config.controller.task_timeout_seconds, 900)
+        if type(deadline) is not int or not 1 <= deadline <= min(config.controller.task_timeout_seconds, 900):
+            raise ValidationError("workflow deadline must be positive and no greater than the configured controller limit")
         spec = WorkflowSpec(identifier, args.objective, str(root), tuple(args.owned_path), tests,
             config.resolve_provider(Role.BUILDER), config.resolve_provider(Role.DEBUGGER), config_digest,
             workspace_manifest(root), correction_round_limit=args.correction_limit if args.correction_limit is not None else config.controller.correction_round_limit,
-            timeout_seconds=min(config.controller.task_timeout_seconds, 900), max_workers=config.controller.max_workers,
+            timeout_seconds=deadline, max_workers=config.controller.max_workers,
             schema_version=2 if args.trial_opt_in else 1, task_tags=tuple(args.task_tag),
             trial_opt_in=args.trial_opt_in)
         protect_inputs(spec, config_path, config)
@@ -102,6 +107,12 @@ def workflow_command(args: argparse.Namespace, config_path: Path, config: Diamon
     diagnostic = probe_version(provider, config.providers[provider].executable)
     if diagnostic.status != "available" or diagnostic.executable is None:
         raise ValidationError(f"workflow provider is unavailable: {diagnostic.status}")
+    learning_report = {} if learning is not None else None
+    options = {"learning": learning, "learning_report": learning_report} if learning is not None else {}
     result = asyncio.run(run_step(ledger, args.workflow_id, args.expected_revision, config_digest,
-                                  diagnostic.executable, diagnostic.version))
-    return {"workflow": result.to_dict()}, 0 if result.status is WorkflowStatus.VERIFIED else 1
+                                  diagnostic.executable, diagnostic.version,
+                                  timeout_seconds=current.spec.timeout_seconds, **options))
+    payload = {"workflow": result.to_dict()}
+    if learning_report is not None:
+        payload["learning"] = learning_report
+    return payload, 0 if result.status is WorkflowStatus.VERIFIED else 1

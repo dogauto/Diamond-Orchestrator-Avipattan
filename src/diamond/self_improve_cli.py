@@ -10,6 +10,7 @@ from .delivery_store import DeliveryStore
 from .errors import ConflictError, ExecutionGuardError, NotFoundError
 from .improvement_publication import project_lock, publish, rollback
 from .improvement_store import ImprovementStore, SOURCE_ROOTS, source_manifest
+from .learning import LearningStore
 from .occupancy import protect_workspace_writers
 from .self_improve import validate_owned_paths
 from .validation import canonical_json, command_id, task_id
@@ -128,7 +129,8 @@ def self_improve_command(args: argparse.Namespace, paths, config, ledger):
         return _review(args, paths, config, ledger, checkpoint, workflow)
     delegated = SimpleNamespace(workflow_command={"status": "show", "events": "events", "run": "step"}[action],
                                 workflow_id=args.workflow_id, expected_revision=getattr(args, "expected_revision", None))
-    result, code = workflow_command(delegated, paths.config, config, ledger)
+    options = {"learning": LearningStore(paths.state, paths.project)} if getattr(args, "use_learning", False) else {}
+    result, code = workflow_command(delegated, paths.config, config, ledger, **options)
     result.update(checkpoint=str(checkpoint), workspace=workflow.spec.workspace_root)
     record = improvements.publication(args.workflow_id)
     result["publication"] = None if record is None else {key: value for key, value in record.items() if key != "intent"}

@@ -44,6 +44,29 @@ class ExecutionTests(ProjectCase):
                                 False, PermissionMode.DEFAULT)
         return packet, attempt, invocation
 
+    def test_direct_launch_and_result_evidence_redact_private_prompt(self) -> None:
+        packet, attempt, invocation = self.fixture()
+        private_prompt = "private fixture objective 9f6c"
+        invocation = replace(invocation,
+                             argv=(*invocation.argv, private_prompt),
+                             prompt_text=private_prompt,
+                             prompt_digest=hashlib.sha256(private_prompt.encode()).hexdigest())
+        with patch.dict(os.environ, {"ANTHROPIC_MODEL": "auto",
+                                     "ANTHROPIC_BASE_URL": "http://127.0.0.1:31415"}):
+            completed, _, execution, _ = asyncio.run(self.execute(packet, attempt, invocation))
+        self.assertEqual(completed.status, AttemptStatus.SUCCEEDED)
+        records = {item.kind: item.to_dict()["payload"] for item in self.store.evidence(TASK_ID)}
+        for kind in ("launch_intent", "provider_result"):
+            self.assertNotIn(private_prompt, json.dumps(records[kind]))
+            self.assertIn("<REDACTED>", records[kind]["argv"][-1])
+        self.assertEqual(records["launch_intent"]["attempt_id"], attempt.attempt_id)
+        self.assertIsNone(records["launch_intent"]["gateway_request_id"])
+        self.assertEqual(records["launch_intent"]["provider_environment"]["anthropic_model_routing"], "auto")
+        self.assertTrue(records["launch_intent"]["provider_environment"]["gateway_loopback"])
+        self.assertEqual(records["direct_provider_diagnostics"]["stream_timing"]["elapsed_ms"],
+                         execution.stream_timing.elapsed_ms)
+        self.assertIsNotNone(records["direct_provider_diagnostics"]["valid_response_at"])
+
     async def execute(self, packet, attempt, invocation, **kwargs):
         return await run_persisted(self.store, packet, attempt, invocation, self.project,
                                     "test-controller", f"run:{packet.task_id}", self.registry, self.context, **kwargs)

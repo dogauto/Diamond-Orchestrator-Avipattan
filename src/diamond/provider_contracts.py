@@ -213,6 +213,9 @@ class TaskRequirements:
             text(self.task_type, "task type", 128)
 
 
+from pathlib import Path
+
+
 @dataclass(frozen=True)
 class TaskExecutionRequest:
     task_id: str
@@ -223,6 +226,12 @@ class TaskExecutionRequest:
     timeout_seconds: int
     continuation_session_id: str | None = None
     execution_policy: "ExecutionPolicy" | None = None
+    agent_id: str | None = None
+    session_id: str | None = None
+    agent_config_dir: Path | None = None
+    ipc_socket_path: Path | None = None
+    ipc_capability: str | None = None
+    runtime_config: object | None = None
 
     def __post_init__(self) -> None:
         command_id(self.task_id)
@@ -237,6 +246,24 @@ class TaskExecutionRequest:
             command_id(self.continuation_session_id)
         if self.execution_policy is not None and not isinstance(self.execution_policy, ExecutionPolicy):
             raise ValidationError("task execution policy is invalid")
+        if self.agent_id is not None:
+            from .claude_session import validate_agent_id
+            validate_agent_id(self.agent_id)
+        if self.session_id is not None:
+            from .agent_runtime import runtime_id
+            runtime_id(self.session_id, "session_id")
+        if self.agent_config_dir is not None:
+            if not isinstance(self.agent_config_dir, Path):
+                raise ValidationError("agent config dir must be a pathlib.Path")
+            if ".." in self.agent_config_dir.parts:
+                raise ValidationError("agent config dir must not contain traversal components")
+        if self.ipc_socket_path is not None:
+            if not isinstance(self.ipc_socket_path, Path):
+                raise ValidationError("ipc socket path must be a pathlib.Path")
+            if ".." in self.ipc_socket_path.parts:
+                raise ValidationError("ipc socket path must not contain traversal components")
+        if self.ipc_capability is not None:
+            text(self.ipc_capability, "ipc capability", 4096)
 
 
 from .provider_execution import (

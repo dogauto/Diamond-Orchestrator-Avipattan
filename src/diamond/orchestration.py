@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from uuid import uuid4
+
+from .agent_runtime import AgentIdentity, AgentSession, AgentSessionStatus
+from .claude_session import agent_config_dir
 from .config import DiamondConfig, load_config
 from .controller import recover_on_startup
 from .controller_dispatcher import PersistedControllerDispatcher, PersistedLaunch
@@ -21,15 +25,17 @@ from .evidence import AttemptStatus, ExecutionAttempt
 from .owner import project_owner
 from .packets import PacketContext, TaskPacket
 from .paths import resolve_paths
+from .paths_utils import reconcile_stale_socket
 from .policy_ipc import AttemptRevocationResult
 from .provider_discovery import DiscoveryState
 from .provider_discovery import DiscoveryEngine, ExecutableCandidate
 from .provider_gateway import ProviderExecutionGateway
+from .provider_metadata import ProviderMetadataRecord
 from .provider_registry import ProviderRegistry
 from .scheduler import Scheduler, SchedulerResult
 from .skills import SkillRegistry
 from .store import EventStore
-from .validation import bounded_int, command_id, exact_keys, task_id as validate_task_id, text
+from .validation import bounded_int, command_id, exact_keys, task_id as validate_task_id, text, utc_now
 
 
 _POLICY_MARKERS: dict[str, tuple[str, ...]] = {
@@ -175,6 +181,7 @@ class OrchestrationRuntime:
     skill_registry: SkillRegistry = SkillRegistry(())
     provider_gateway: ProviderExecutionGateway | None = None
     lifecycle: "OrchestrationLifecycle" | None = None
+    _allow_synthetic_test: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.registry, ProviderRegistry):
@@ -208,7 +215,7 @@ class OrchestrationLifecycle:
     __slots__ = ("ipc_context", "watchdog", "expiry_sweeper", "eval_thread",
                  "shutdown_event", "loop_interval", "attempt_ipc_contexts",
                  "_cleanup_failed", "_cleanup_pending", "_registry_lock",
-                 "_permanently_revoked")
+                 "_permanently_revoked", "_cleanup_error_details")
 
     def __init__(self) -> None:
         self.ipc_context: Any = None  # PolicyIPCServerContext
@@ -223,6 +230,8 @@ class OrchestrationLifecycle:
         # Contexts whose cleanup failed. Kept so a later retry can observe
         # and retry the failure; never silently dropped.
         self._cleanup_failed: dict[str, AttemptRevocationResult] = {}
+        # Structured error details for cleanup failures.
+        self._cleanup_error_details: dict[str, list[str]] = {}
         # IPC contexts that had a non-REVOKED cleanup but still need to be
         # cleaned up again on the next retry call. The context is retained
         # (not popped from attempt_ipc_contexts is not possible here since
@@ -273,7 +282,7 @@ class OrchestrationLifecycle:
                 return AttemptRevocationResult.UNKNOWN_ATTEMPT
         try:
             result = ctx.revoke()
-        except Exception:
+        except Exception as exc:
             # Authority revocation failed — store context + error for retry.
             # Do NOT re-raise: the caller (dispatcher) already handles the
             # original exception separately, and re-raising here would
@@ -281,6 +290,7 @@ class OrchestrationLifecycle:
             with self._registry_lock:
                 self._cleanup_failed[attempt_id] = AttemptRevocationResult.CLEANUP_FAILED
                 self._cleanup_pending[attempt_id] = (ctx, AttemptRevocationResult.CLEANUP_FAILED)
+                self._cleanup_error_details[attempt_id] = [f"revoke_attempt exception: {exc}"]
             self._permanently_revoked.add(attempt_id)
             return AttemptRevocationResult.CLEANUP_FAILED
         with self._registry_lock:
@@ -288,6 +298,7 @@ class OrchestrationLifecycle:
             if result is AttemptRevocationResult.REVOKED:
                 self._cleanup_failed.pop(attempt_id, None)
                 self._cleanup_pending.pop(attempt_id, None)
+                self._cleanup_error_details.pop(attempt_id, None)
             else:
                 self._cleanup_failed[attempt_id] = result
                 # Retain the context for retry; do NOT discard here
@@ -309,14 +320,16 @@ class OrchestrationLifecycle:
                 # authority was invalidated — surface that explicitly.
                 if "no active binding found" in str(exc):
                     return result
-                self._cleanup_failed[attempt_id] = (
-                    AttemptRevocationResult.AUTHORITY_REVOKED_RESOURCE_CLEANUP_INCOMPLETE
-                )
-                # Retain the context so retry_cleanup_failed() can replay the
-                # cleanup attempt after the transient binding failure clears.
-                self._cleanup_pending[attempt_id] = (
-                    ctx, AttemptRevocationResult.AUTHORITY_REVOKED_RESOURCE_CLEANUP_INCOMPLETE
-                )
+                with self._registry_lock:
+                    self._cleanup_failed[attempt_id] = (
+                        AttemptRevocationResult.AUTHORITY_REVOKED_RESOURCE_CLEANUP_INCOMPLETE
+                    )
+                    # Retain the context so retry_cleanup_failed() can replay the
+                    # cleanup attempt after the transient binding failure clears.
+                    self._cleanup_pending[attempt_id] = (
+                        ctx, AttemptRevocationResult.AUTHORITY_REVOKED_RESOURCE_CLEANUP_INCOMPLETE
+                    )
+                    self._cleanup_error_details[attempt_id] = [f"persistent binding revocation failed: {exc}"]
                 return AttemptRevocationResult.AUTHORITY_REVOKED_RESOURCE_CLEANUP_INCOMPLETE
         return result
 
@@ -479,10 +492,35 @@ def build_trusted_runtime(
             raise ExecutionGuardError("FreeLLMAPI readiness check failed") from None
         raise
 
-    # Create the IPC socket in a temp directory under project state.
+    # Create the IPC socket in a temp directory under runtime state or project state.
     # The socket lives for the entire runtime lifetime.
-    ipc_dir = project / ".diamond" / "ipc"
+    ipc_dir = (store.database.parent / "ipc") if store._database_present() else (project / ".diamond" / "ipc")
     ipc_dir.mkdir(parents=True, exist_ok=True)
+    # Sweep stale sockets left by crashed controllers so they don't linger.
+    # Correctly distinguish ESRCH (dead) from EPERM (alive, foreign user).
+    import errno
+    for old_sock in ipc_dir.glob("policy-*.sock"):
+        try:
+            parts = old_sock.stem.split("-")
+            if len(parts) >= 2:
+                try:
+                    pid = int(parts[1])
+                    os.kill(pid, 0)
+                    continue  # process is alive; leave socket alone
+                except OSError as exc:
+                    if exc.errno != errno.ESRCH:
+                        # EPERM (foreign user) or other error -> process may be alive; leave alone
+                        continue
+                    # ESRCH -> process is dead; fall through to cleanup
+            # Additional ownership check before cleanup
+            try:
+                if old_sock.stat().st_uid != os.getuid():
+                    continue  # not owned by this user; do not unlink
+            except OSError:
+                pass  # file gone or stat error; skip
+            reconcile_stale_socket(old_sock)
+        except Exception:
+            pass  # best-effort cleanup; never abort startup on stale-socket errors
     socket_path = ipc_dir / f"policy-{os.getpid()}.sock"
 
     # Register the actual provider manifest and record real CLI discovery and
@@ -521,6 +559,12 @@ def build_trusted_runtime(
         authorized=True,
         evidence=("authenticated FreeLLMAPI /v1/models readiness check",),
     )
+    if store._database_present():
+        try:
+            metadata_record = ProviderMetadataRecord.from_descriptor(descriptor, utc_now())
+            store.register_provider_metadata(metadata_record, "orchestrate:bootstrap:provider_metadata")
+        except Exception:
+            pass
 
     # Create and start the IPC server for policy decisions.
     # We use the controller process identity as the authoritative agent.
@@ -726,6 +770,162 @@ def _runtime_context(packet: TaskPacket) -> PacketContext:
     )
 
 
+def _resolve_or_register_agent(store: EventStore, packet: TaskPacket, command_prefix: str) -> AgentIdentity:
+    """Ensure a persistent Diamond AgentIdentity exists for this task execution."""
+    if not store._database_present():
+        raise ExecutionGuardError("cannot register agent: persistent database is unavailable")
+    try:
+        existing = store.agent_identities(task_id=packet.task_id)
+        for agent in existing:
+            if (agent.task_id == packet.task_id
+                    and agent.role == packet.role
+                    and agent.provider == packet.provider
+                    and agent.adapter_id == packet.stable_adapter_id):
+                return agent
+    except Exception as exc:
+        raise ExecutionGuardError(f"failed to query agent identities: {exc}") from exc
+
+    agent_id = uuid4().hex
+    agent_name = f"{packet.role.value}-{packet.task_id}"
+    try:
+        return store.register_agent(
+            agent_id=agent_id,
+            agent_name=agent_name,
+            role=packet.role,
+            provider=packet.provider,
+            adapter_id=packet.stable_adapter_id,
+            task_id=packet.task_id,
+            command_id=f"{command_prefix}:agent",
+        )
+    except Exception as exc:
+        # Re-read and match exact identity on conflict or retry
+        try:
+            existing = store.agent_identities(task_id=packet.task_id)
+            for agent in existing:
+                if (agent.task_id == packet.task_id
+                        and agent.role == packet.role
+                        and agent.provider == packet.provider
+                        and agent.adapter_id == packet.stable_adapter_id):
+                    return agent
+        except Exception:
+            pass
+        raise ExecutionGuardError(f"failed to establish durable agent identity: {exc}") from exc
+
+
+def _is_session_reconciled(store: EventStore, session: AgentSession) -> bool:
+    """Authoritatively verify whether an existing session is safe to reuse.
+
+    A session must be rejected when:
+    - It has an unresolved or uncertain attempt.
+    - Its latest completed execution cannot be reconciled.
+    - Its provider-session identifier conflicts with its last confirmed execution.
+    - The store cannot provide authoritative reconciliation data.
+    """
+    if not hasattr(store, "session_attempts"):
+        return False
+
+    try:
+        attempts = store.session_attempts(session.session_id)
+    except Exception:
+        # Failure of authoritative reconciliation query -> fail-closed
+        return False
+
+    # Check 1: No unresolved or uncertain attempts
+    for att in attempts:
+        if att.status in (AttemptStatus.INTENDED, AttemptStatus.STARTED, AttemptStatus.AMBIGUOUS):
+            return False
+
+    completed = [
+        att for att in attempts
+        if att.status in (AttemptStatus.SUCCEEDED, AttemptStatus.FAILED, AttemptStatus.CANCELLED)
+        or att.completed_at is not None
+    ]
+    if not completed:
+        # If no attempts have completed, eligible only if unconfirmed initial state
+        return session.provider_session_id is None
+
+    # Check 2: Latest successful attempt must match session.provider_session_id exactly
+    successful = [att for att in completed if att.status is AttemptStatus.SUCCEEDED and att.provider_session_id is not None]
+    if successful:
+        latest_success = successful[-1]
+        if session.provider_session_id != latest_success.provider_session_id:
+            return False
+
+    # Check 3: Latest completed attempt provider_session_id (if present) must not conflict
+    latest_completed = completed[-1]
+    if latest_completed.provider_session_id is not None:
+        if session.provider_session_id != latest_completed.provider_session_id:
+            return False
+
+    # Check 4: If session has a provider_session_id, at least one successful attempt must confirm it
+    if session.provider_session_id is not None and not successful:
+        return False
+
+    return True
+
+
+def _resolve_or_create_session(store: EventStore, agent: AgentIdentity, packet: TaskPacket, command_prefix: str) -> AgentSession:
+    """Ensure a persistent Diamond AgentSession exists for this agent."""
+    if not store._database_present():
+        raise ExecutionGuardError("cannot create agent session: persistent database is unavailable")
+    try:
+        task_ids = dict.fromkeys([packet.task_id, getattr(agent, "task_id", None)])
+        existing_sessions: list[AgentSession] = []
+        for tid in task_ids:
+            if tid is not None:
+                existing_sessions.extend(store.agent_sessions(task_id=tid))
+        for s in existing_sessions:
+            if (s.agent_id == agent.agent_id
+                    and s.provider == packet.provider
+                    and s.adapter_id == packet.stable_adapter_id
+                    and s.status in (AgentSessionStatus.ACTIVE, AgentSessionStatus.CREATED)):
+                if not _is_session_reconciled(store, s):
+                    if hasattr(store, "update_session_status"):
+                        try:
+                            store.update_session_status(s.session_id, AgentSessionStatus.FAILED, f"{command_prefix}:quarantine")
+                        except Exception:
+                            pass
+                    continue
+                return s
+    except Exception as exc:
+        raise ExecutionGuardError(f"failed to query agent sessions: {exc}") from exc
+
+    session_id = uuid4().hex
+    try:
+        return store.create_agent_session(
+            session_id=session_id,
+            agent_id=agent.agent_id,
+            provider=packet.provider,
+            adapter_id=packet.stable_adapter_id,
+            command_id=f"{command_prefix}:session",
+            provider_session_id=None,
+        )
+    except Exception as exc:
+        # Re-read and match exact session on conflict or retry
+        try:
+            task_ids = dict.fromkeys([packet.task_id, getattr(agent, "task_id", None)])
+            existing_sessions = []
+            for tid in task_ids:
+                if tid is not None:
+                    existing_sessions.extend(store.agent_sessions(task_id=tid))
+            for s in existing_sessions:
+                if (s.agent_id == agent.agent_id
+                        and s.provider == packet.provider
+                        and s.adapter_id == packet.stable_adapter_id
+                        and s.status in (AgentSessionStatus.ACTIVE, AgentSessionStatus.CREATED)):
+                    if not _is_session_reconciled(store, s):
+                        if hasattr(store, "update_session_status"):
+                            try:
+                                store.update_session_status(s.session_id, AgentSessionStatus.FAILED, f"{command_prefix}:quarantine")
+                            except Exception:
+                                pass
+                        continue
+                    return s
+        except Exception:
+            pass
+        raise ExecutionGuardError(f"failed to establish durable agent session: {exc}") from exc
+
+
 def _trusted_launches(
     tasks: Mapping[str, TaskSpec],
     descriptors: Mapping[str, DeclarativeLaunch],
@@ -733,10 +933,13 @@ def _trusted_launches(
     runtime: OrchestrationRuntime,
     owner: str,
     max_workers: int,
+    *,
+    _allow_synthetic_test: bool = False,
 ) -> dict[str, PersistedLaunch]:
     if runtime.lifecycle is None or runtime.lifecycle.ipc_context is None:
         raise ValidationError("trusted launch requires initialized lifecycle with IPC context")
     launches: dict[str, PersistedLaunch] = {}
+    is_synthetic_test = _allow_synthetic_test or getattr(runtime, "_allow_synthetic_test", False)
     for task_id, descriptor in descriptors.items():
         validate_task_id(task_id)
         if task_id not in tasks:
@@ -747,6 +950,15 @@ def _trusted_launches(
             raise ValidationError("launch accepted packet does not match task_id")
         if packet.provider_id != descriptor.provider_id or packet.adapter_id != descriptor.adapter_id:
             raise ValidationError("launch provider binding does not match accepted packet")
+        if not is_synthetic_test:
+            if descriptor.provider_id != Provider.FREELLMAPI.value or packet.provider is not Provider.FREELLMAPI:
+                raise ExecutionGuardError(
+                    f"exclusive provider violation: provider {descriptor.provider_id!r} is not permitted; only freellmapi is bound"
+                )
+            if descriptor.adapter_id != "claude-code" or packet.adapter_id != "claude-code":
+                raise ExecutionGuardError(
+                    f"exclusive adapter violation: adapter {descriptor.adapter_id!r} is not permitted; only claude-code is bound"
+                )
         spec = tasks[task_id]
         metadata = store.provider_metadata(descriptor.provider_id)
         if metadata.adapter_id != descriptor.adapter_id:
@@ -771,6 +983,11 @@ def _trusted_launches(
         ):
             raise ValidationError("launch accepted packet does not match task specification")
 
+        # Resolve persistent agent identity and session for this task execution
+        agent = _resolve_or_register_agent(store, packet, command_prefix=f"orchestrate:{task_id}")
+        session = _resolve_or_create_session(store, agent, packet, command_prefix=f"orchestrate:{task_id}:{packet.attempt_id[:16]}")
+        config_dir = agent_config_dir(store.database.parent, agent.agent_id, attempt_id=packet.attempt_id)
+
         # Create per-attempt IPC context for policy decisions.
         # The controller owns the server; the adapter gets the capability.
         # Each attempt gets its own socket path to avoid binding conflicts.
@@ -786,27 +1003,13 @@ def _trusted_launches(
         attempt_ipc = PolicyIPCServerContext(
             socket_path=attempt_socket_path,
             store=store,
-            agent_id=packet.adapter_id,
+            agent_id=agent.agent_id,
             task_id=packet.task_id,
             attempt_id=packet.attempt_id,
             command_prefix=f"orchestrate:{task_id}",
+            session_id=session.session_id,
         )
         attempt_ipc.start()
-
-        # Update the adapter's runtime_config with the per-attempt capability
-        new_runtime_config = runtime.gateway.registry.get(descriptor.provider_id).adapter._runtime_config
-        if new_runtime_config is not None:
-            from .claude_code_adapter import ClaudeCodeRuntimeConfig
-            new_runtime_config = ClaudeCodeRuntimeConfig(
-                base_url=new_runtime_config.base_url,
-                auth_token=new_runtime_config.auth_token,
-                agent_config_dir=new_runtime_config.agent_config_dir,
-                session_id=new_runtime_config.session_id,
-                ipc_socket_path=attempt_ipc.ipc_socket_path,
-                ipc_capability=attempt_ipc.ipc_capability,
-            )
-            # Update the adapter's runtime config in-place
-            runtime.gateway.registry.get(descriptor.provider_id).adapter._runtime_config = new_runtime_config
 
         # Store the attempt IPC context for cleanup, keyed by attempt_id
         # so two attempts of the same task never overwrite each other.
@@ -828,6 +1031,13 @@ def _trusted_launches(
             output_artifacts=(),
             max_workers=max_workers,
             provider_gateway=runtime.gateway,
+            lifecycle=runtime.lifecycle,
+            agent_id=agent.agent_id,
+            session_id=session.session_id,
+            agent_config_dir=config_dir,
+            ipc_socket_path=attempt_ipc.ipc_socket_path,
+            ipc_capability=attempt_ipc.ipc_capability,
+            continuation_session_id=session.provider_session_id,
         )
     return launches
 

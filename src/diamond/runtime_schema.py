@@ -94,8 +94,25 @@ RUNTIME_SCHEMA_STATEMENTS = (
         SELECT 1 FROM message_delivery_events WHERE event_id=NEW.event_id OR command_id=NEW.command_id
             OR (message_id=NEW.message_id AND revision=NEW.revision))
         BEGIN SELECT RAISE(ABORT, 'message delivery events cannot be replaced'); END""",
+    """CREATE TABLE attempt_session_bindings (
+        attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+        session_id TEXT NOT NULL REFERENCES agent_sessions(session_id),
+        created_at TEXT NOT NULL) WITHOUT ROWID""",
+    """CREATE TRIGGER attempt_session_bindings_no_update BEFORE UPDATE ON attempt_session_bindings
+        BEGIN SELECT RAISE(ABORT, 'attempt session bindings are immutable'); END""",
+    """CREATE TRIGGER attempt_session_bindings_no_delete BEFORE DELETE ON attempt_session_bindings
+        BEGIN SELECT RAISE(ABORT, 'attempt session bindings are immutable'); END""",
+    """CREATE TRIGGER attempt_session_bindings_no_replace BEFORE INSERT ON attempt_session_bindings
+        WHEN EXISTS (SELECT 1 FROM attempt_session_bindings WHERE attempt_id=NEW.attempt_id)
+        BEGIN SELECT RAISE(ABORT, 'attempt session bindings cannot be replaced'); END""",
+    """CREATE INDEX attempt_session_bindings_session_id ON attempt_session_bindings(session_id)""",
 )
 
 RUNTIME_SCHEMA_OBJECTS = frozenset(
     statement.split()[2] for statement in RUNTIME_SCHEMA_STATEMENTS
+)
+
+RUNTIME_TABLES = frozenset(
+    statement.split()[2] for statement in RUNTIME_SCHEMA_STATEMENTS
+    if statement.strip().upper().startswith("CREATE TABLE")
 )

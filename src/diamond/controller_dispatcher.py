@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,7 +38,7 @@ def _merge_revocation_payload(evidence: EvidenceRecord, extra: dict[str, Any]) -
     """
     try:
         payload = canonical_json({**parse_canonical_json(evidence.payload_json), **extra})
-        return replace(evidence, payload_json=payload)
+        return replace(evidence, payload_json=payload, digest_sha256=digest_text(payload))
     except Exception:
         return evidence
 
@@ -69,6 +70,12 @@ class PersistedLaunch:
     provider_gateway: ProviderExecutionGateway | None = None
     command_prefix: str | None = None
     lifecycle: "OrchestrationLifecycle" | None = None
+    agent_id: str | None = None
+    session_id: str | None = None
+    agent_config_dir: Path | None = None
+    ipc_socket_path: Path | None = None
+    ipc_capability: str | None = None
+    continuation_session_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.store, EventStore):
@@ -95,6 +102,22 @@ class PersistedLaunch:
             from .orchestration import OrchestrationLifecycle
             if not isinstance(self.lifecycle, OrchestrationLifecycle):
                 raise ValidationError("lifecycle must be an OrchestrationLifecycle instance")
+        if self.agent_id is not None:
+            text(self.agent_id, "persisted launch agent id", 256)
+        if self.session_id is not None:
+            text(self.session_id, "persisted launch session id", 256)
+        if self.agent_config_dir is not None:
+            if not isinstance(self.agent_config_dir, Path):
+                raise ValidationError("agent config dir must be a pathlib.Path")
+            if ".." in self.agent_config_dir.parts:
+                raise ValidationError("agent config dir must not contain traversal components")
+        if self.ipc_socket_path is not None:
+            if not isinstance(self.ipc_socket_path, Path):
+                raise ValidationError("ipc socket path must be a pathlib.Path")
+            if ".." in self.ipc_socket_path.parts:
+                raise ValidationError("ipc socket path must not contain traversal components")
+        if self.ipc_capability is not None:
+            text(self.ipc_capability, "ipc capability", 4096)
         if self.packet.task_id != self.attempt.task_id:
             raise ValidationError("persisted launch packet and attempt task IDs differ")
         if self.packet.attempt_id != self.attempt.attempt_id:
@@ -136,6 +159,9 @@ class PersistedControllerDispatcher(Dispatcher):
             raise ValidationError("resume_completed must be boolean")
         self._resume_completed = resume_completed
         self._launches = dict(launches)
+        self._cleanup_errors: dict[str, str] = {}
+        self._cleanup_error_details: dict[str, list[str]] = {}
+        self._evidence_write_errors: dict[str, str] = {}
         for task_id, launch in self._launches.items():
             if not isinstance(task_id, str) or not task_id:
                 raise ValidationError("persisted controller launch keys must be nonblank strings")
@@ -204,7 +230,221 @@ class PersistedControllerDispatcher(Dispatcher):
         error = None
         if status is not TaskStatus.SUCCEEDED:
             error = completed.detail or result.detail or execution.detail or completed.status.value
+
+        # Surface cleanup failure to caller or operator
+        cleanup_failed = False
+        revocation_error = None
+        revocation_res = None
+        try:
+            ev_data = json.loads(evidence.payload_json) if hasattr(evidence, "payload_json") else {}
+            if isinstance(ev_data, dict):
+                if (
+                    ev_data.get("revocation_result") in (
+                        AttemptRevocationResult.CLEANUP_FAILED.value,
+                        AttemptRevocationResult.AUTHORITY_REVOKED_RESOURCE_CLEANUP_INCOMPLETE.value,
+                    )
+                    or "revocation_error" in ev_data
+                ):
+                    cleanup_failed = True
+                    revocation_error = ev_data.get("revocation_error")
+                    revocation_res = ev_data.get("revocation_result", AttemptRevocationResult.CLEANUP_FAILED.value)
+        except Exception:
+            pass
+
+        if launch.lifecycle is not None and hasattr(launch.lifecycle, "_cleanup_failed"):
+            if completed.attempt_id in launch.lifecycle._cleanup_failed:
+                cleanup_failed = True
+                failed_res = launch.lifecycle._cleanup_failed[completed.attempt_id]
+                revocation_res = failed_res.value if hasattr(failed_res, "value") else str(failed_res)
+        if completed.attempt_id in self._cleanup_errors:
+            cleanup_failed = True
+            revocation_error = self._cleanup_errors[completed.attempt_id]
+
+        if completed.attempt_id in self._evidence_write_errors:
+            ev_err = self._evidence_write_errors[completed.attempt_id]
+            metadata["evidence_write_error"] = ev_err
+            error = f"{error}; evidence write failed: {ev_err}" if error else f"evidence write failed: {ev_err}"
+
+        if cleanup_failed:
+            metadata["cleanup_failed"] = True
+            # Requirement 1: Preserve original execution outcome separately in metadata
+            metadata["execution_status"] = completed.status.value
+            # Requirement 1: Return TaskStatus.FAILED for overall task result; must not claim success
+            status = TaskStatus.FAILED
+
+            if isinstance(revocation_res, AttemptRevocationResult):
+                rev_outcome = revocation_res.value
+            elif isinstance(revocation_res, str):
+                rev_outcome = revocation_res
+            elif hasattr(revocation_res, "value") and isinstance(revocation_res.value, str):
+                rev_outcome = revocation_res.value
+            else:
+                rev_outcome = AttemptRevocationResult.CLEANUP_FAILED.value
+            metadata["revocation_result"] = rev_outcome
+            if revocation_error:
+                metadata["revocation_error"] = str(revocation_error)
+            cleanup_msg = f"revocation/cleanup failed: {rev_outcome}"
+            if revocation_error:
+                cleanup_msg = f"{cleanup_msg}: {revocation_error}"
+            error = f"{error}; {cleanup_msg}" if error else cleanup_msg
+
         return TaskResult(task.task_id, status, error, metadata)
+
+    def _emergency_ipc_cleanup(
+        self,
+        launch: PersistedLaunch,
+        attempt_id: str,
+        cleanup_error: BaseException | None = None,
+    ) -> list[str]:
+        """Independently shut down IPC server and invalidate capability on revocation failure."""
+        emergency_failures: list[str] = []
+
+        ctx = None
+        if launch.lifecycle is not None:
+            if hasattr(launch.lifecycle, "attempt_ipc_contexts"):
+                ctx = launch.lifecycle.attempt_ipc_contexts.get(attempt_id)
+            if ctx is None and hasattr(launch.lifecycle, "_cleanup_pending"):
+                pending = launch.lifecycle._cleanup_pending.get(attempt_id)
+                if pending and isinstance(pending, tuple):
+                    ctx = pending[0]
+
+        # 1. Immediate in-memory authorization barrier (active as early as possible)
+        if ctx is not None:
+            server = getattr(ctx, "server", None)
+            if server is not None:
+                try:
+                    lock = getattr(server, "_revocation_lock", None)
+                    if lock is not None:
+                        with lock:
+                            server._revoked = True
+                    else:
+                        server._revoked = True
+                except Exception as exc:
+                    emergency_failures.append(f"in-memory authorization barrier error: {exc}")
+
+        if launch.lifecycle is not None:
+            try:
+                reg_lock = getattr(launch.lifecycle, "_registry_lock", None)
+                if reg_lock is not None:
+                    with reg_lock:
+                        if hasattr(launch.lifecycle, "_cleanup_failed"):
+                            launch.lifecycle._cleanup_failed[attempt_id] = AttemptRevocationResult.CLEANUP_FAILED
+                        if hasattr(launch.lifecycle, "_permanently_revoked"):
+                            launch.lifecycle._permanently_revoked.add(attempt_id)
+                        if hasattr(launch.lifecycle, "attempt_ipc_contexts"):
+                            launch.lifecycle.attempt_ipc_contexts.pop(attempt_id, None)
+                else:
+                    if hasattr(launch.lifecycle, "_cleanup_failed"):
+                        launch.lifecycle._cleanup_failed[attempt_id] = AttemptRevocationResult.CLEANUP_FAILED
+                    if hasattr(launch.lifecycle, "_permanently_revoked"):
+                        launch.lifecycle._permanently_revoked.add(attempt_id)
+                    if hasattr(launch.lifecycle, "attempt_ipc_contexts"):
+                        launch.lifecycle.attempt_ipc_contexts.pop(attempt_id, None)
+            except Exception as exc:
+                emergency_failures.append(f"lifecycle registration update error: {exc}")
+
+        # 2. Transport shutdown (attempted independently)
+        if ctx is not None:
+            try:
+                if hasattr(ctx, "_stop_transport"):
+                    ctx._stop_transport()
+                elif hasattr(ctx, "stop"):
+                    ctx.stop()
+            except Exception as exc:
+                emergency_failures.append(f"transport shutdown failed: {exc}")
+
+        # 3. Socket cleanup (attempted independently)
+        sock = getattr(ctx, "socket_path", None)
+        if sock is not None and isinstance(sock, Path):
+            try:
+                sock.unlink(missing_ok=True)
+            except Exception as exc:
+                emergency_failures.append(f"socket cleanup failed ({sock}): {exc}")
+
+        if (
+            launch.ipc_socket_path is not None
+            and isinstance(launch.ipc_socket_path, Path)
+            and launch.ipc_socket_path != sock
+        ):
+            try:
+                launch.ipc_socket_path.unlink(missing_ok=True)
+            except Exception as exc:
+                emergency_failures.append(f"socket cleanup failed ({launch.ipc_socket_path}): {exc}")
+
+        # 4. Persistent binding revocation (attempted independently)
+        if hasattr(launch.store, "revoke_policy_ipc_binding"):
+            try:
+                launch.store.revoke_policy_ipc_binding(
+                    attempt_id, f"{launch.effective_command_prefix}:emergency-revoke"
+                )
+            except Exception as exc:
+                if "no active binding found" not in str(exc).lower():
+                    emergency_failures.append(f"persistent binding revocation failed: {exc}")
+
+        all_failures: list[str] = []
+        if cleanup_error is not None:
+            all_failures.append(f"revocation attempt failed: {cleanup_error}")
+        all_failures.extend(emergency_failures)
+
+        summary = "; ".join(all_failures) if all_failures else "emergency cleanup failure"
+        self._cleanup_errors[attempt_id] = summary
+        self._cleanup_error_details[attempt_id] = all_failures
+
+        if launch.lifecycle is not None and hasattr(launch.lifecycle, "_cleanup_error_details"):
+            launch.lifecycle._cleanup_error_details[attempt_id] = all_failures
+
+        return all_failures
+
+    def _record_revocation_evidence_if_needed(
+        self,
+        launch: PersistedLaunch,
+        attempt_id: str,
+        task_id: str,
+        revocation_result: AttemptRevocationResult | None,
+        cleanup_error: BaseException | None = None,
+    ) -> None:
+        """Record explicit revocation outcome or cleanup failure evidence without duplicating."""
+        try:
+            existing = launch.store.evidence(task_id)
+            for ev in existing:
+                if ev.attempt_id == attempt_id and ev.kind == "revocation_result":
+                    return
+        except Exception:
+            pass
+
+        outcome_val = (
+            revocation_result.value
+            if isinstance(revocation_result, AttemptRevocationResult)
+            else (AttemptRevocationResult.CLEANUP_FAILED.value if cleanup_error else "unknown")
+        )
+        payload_dict: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "task_id": task_id,
+            "outcome": outcome_val,
+            "revocation_result": outcome_val,
+            "agent_id": launch.agent_id or launch.packet.adapter_id or launch.packet.provider,
+        }
+        if cleanup_error is not None:
+            payload_dict["reasoning"] = f"revocation exception: {cleanup_error}"
+            payload_dict["revocation_error"] = str(cleanup_error)
+        else:
+            payload_dict["reasoning"] = f"attempt {attempt_id} revoked with outcome: {outcome_val}"
+        payload = canonical_json(payload_dict)
+        try:
+            launch.store.record_evidence(
+                EvidenceRecord(
+                    evidence_id=_uuid_module.uuid4().hex,
+                    attempt_id=attempt_id,
+                    kind="revocation_result",
+                    created_at=utc_now(),
+                    payload_json=payload,
+                    digest_sha256=digest_text(payload),
+                ),
+                f"{launch.effective_command_prefix}:revocation-evidence",
+            )
+        except Exception as exc:
+            # Evidence persistence failure must not prevent shutdown, but must be visible
+            self._evidence_write_errors[attempt_id] = str(exc)
 
     async def _run_launch(
         self, launch: PersistedLaunch, dependencies_satisfied: bool
@@ -229,64 +469,117 @@ class PersistedControllerDispatcher(Dispatcher):
                 provider_gateway=launch.provider_gateway,
                 lifecycle=launch.lifecycle,
                 dependencies_satisfied=dependencies_satisfied,
+                agent_id=launch.agent_id,
+                session_id=launch.session_id,
+                agent_config_dir=launch.agent_config_dir,
+                ipc_socket_path=launch.ipc_socket_path,
+                ipc_capability=launch.ipc_capability,
+                continuation_session_id=launch.continuation_session_id,
             )
-        except BaseException:
+        except BaseException as exec_exc:
             # Revoke IPC authority before propagating so a raised
             # run_persisted (exception, timeout, cancellation) never leaves
             # the attempt's capability registered. Revocation failure must
             # not mask the original error; cleanup failures are recorded
             # in the lifecycle's cleanup-pending set for later retry.
             if launch.lifecycle is not None:
+                cleanup_err: BaseException | None = None
+                res: AttemptRevocationResult | None = None
                 try:
-                    launch.lifecycle.revoke_attempt(launch.attempt.attempt_id)
-                except Exception:
-                    pass  # Best-effort; original exception will propagate
-            raise
+                    res = launch.lifecycle.revoke_attempt(launch.attempt.attempt_id)
+                except Exception as exc:
+                    cleanup_err = exc
+                    res = AttemptRevocationResult.CLEANUP_FAILED
+
+                emergency_failures: list[str] = []
+                if cleanup_err is not None or res is AttemptRevocationResult.CLEANUP_FAILED:
+                    emergency_failures = self._emergency_ipc_cleanup(
+                        launch, launch.attempt.attempt_id, cleanup_err
+                    )
+
+                self._record_revocation_evidence_if_needed(
+                    launch=launch,
+                    attempt_id=launch.attempt.attempt_id,
+                    task_id=launch.attempt.task_id,
+                    revocation_result=res,
+                    cleanup_error=cleanup_err or (self._cleanup_errors.get(launch.attempt.attempt_id) if launch.attempt.attempt_id in self._cleanup_errors else None),
+                )
+
+                if cleanup_err is not None or emergency_failures or res is AttemptRevocationResult.CLEANUP_FAILED:
+                    cleanup_summary = self._cleanup_errors.get(launch.attempt.attempt_id) or str(cleanup_err)
+                    diag = (
+                        f"IPC revocation/cleanup failed for attempt {launch.attempt.attempt_id}: "
+                        f"{cleanup_summary}"
+                    )
+                    if hasattr(exec_exc, "add_note"):
+                        try:
+                            exec_exc.add_note(diag)
+                        except Exception:
+                            pass
+                    try:
+                        setattr(exec_exc, "cleanup_failure", cleanup_summary)
+                        setattr(exec_exc, "cleanup_diagnostics", diag)
+                        setattr(exec_exc, "cleanup_error_details", self._cleanup_error_details.get(launch.attempt.attempt_id, []))
+                    except Exception:
+                        pass
+                    try:
+                        import sys
+                        sys.stderr.write(f"\n[SECURITY WARNING] {diag}\n")
+                    except Exception:
+                        pass
+            raise exec_exc
         # After the attempt execution boundary, revoke the attempt's
         # IPC capability so no post-completion request can use the old
         # authority. This runs on every path: success, failure, timeout,
-        # cancellation. Revocation failure must not swallow the original
-        # result; instead it is recorded as separate evidence.
+        # cancellation. If run_persisted already revoked and recorded evidence,
+        # revoke_attempt returns ALREADY_REVOKED; we avoid duplicate evidence.
         revocation_result: AttemptRevocationResult | None = None
+        cleanup_error: BaseException | None = None
         if launch.lifecycle is not None and completed.attempt_id is not None:
             try:
                 revocation_result = launch.lifecycle.revoke_attempt(completed.attempt_id)
             except Exception as exc:
                 # Capture cleanup failure without masking the original error.
+                cleanup_error = exc
                 revocation_result = AttemptRevocationResult.CLEANUP_FAILED
-                evidence = _merge_revocation_payload(
-                    evidence, {"revocation_error": str(exc), "revocation_result": revocation_result.value}
+
+            emergency_failures: list[str] = []
+            if (
+                cleanup_error is not None
+                or revocation_result not in (AttemptRevocationResult.REVOKED, AttemptRevocationResult.ALREADY_REVOKED)
+            ):
+                emergency_failures = self._emergency_ipc_cleanup(
+                    launch, completed.attempt_id, cleanup_error
                 )
-            else:
-                # Record revocation outcome as structured evidence.
-                if revocation_result is not AttemptRevocationResult.REVOKED:
-                    evidence = _merge_revocation_payload(
-                        evidence,
-                        {
-                            "revocation_result": revocation_result.value,
-                            "reason": f"attempt {completed.attempt_id} revoked with outcome: {revocation_result.value}",
-                        },
-                    )
-                try:
-                    payload = canonical_json({
-                        "attempt_id": completed.attempt_id,
-                        "task_id": completed.task_id,
+
+            self._record_revocation_evidence_if_needed(
+                launch=launch,
+                attempt_id=completed.attempt_id,
+                task_id=completed.task_id,
+                revocation_result=revocation_result,
+                cleanup_error=cleanup_error or (self._cleanup_errors.get(completed.attempt_id) if completed.attempt_id in self._cleanup_errors else None),
+            )
+
+            if completed.attempt_id in self._cleanup_errors:
+                evidence = _merge_revocation_payload(
+                    evidence,
+                    {
+                        "revocation_error": self._cleanup_errors[completed.attempt_id],
+                        "revocation_result": AttemptRevocationResult.CLEANUP_FAILED.value,
+                    },
+                )
+            elif cleanup_error is not None:
+                evidence = _merge_revocation_payload(
+                    evidence, {"revocation_error": str(cleanup_error), "revocation_result": revocation_result.value}
+                )
+            elif revocation_result not in (AttemptRevocationResult.REVOKED, AttemptRevocationResult.ALREADY_REVOKED):
+                evidence = _merge_revocation_payload(
+                    evidence,
+                    {
                         "revocation_result": revocation_result.value,
-                        "agent_id": launch.packet.adapter_id or launch.packet.provider,
-                    })
-                    launch.store.record_evidence(
-                        EvidenceRecord(
-                            evidence_id=_uuid_module.uuid4().hex,
-                            attempt_id=completed.attempt_id,
-                            kind="revocation_result",
-                            created_at=utc_now(),
-                            payload_json=payload,
-                            digest_sha256=digest_text(payload),
-                        ),
-                        f"{launch.effective_command_prefix}:revocation-evidence",
-                    )
-                except Exception:
-                    pass  # Evidence persistence failure must not mask execution result
+                        "reason": f"attempt {completed.attempt_id} revoked with outcome: {revocation_result.value}",
+                    },
+                )
         return completed, result, execution, evidence
 
     @staticmethod
@@ -312,9 +605,40 @@ class PersistedControllerDispatcher(Dispatcher):
         }:
             return None
         evidence_id = None
+        cleanup_failed = False
+        revocation_error = None
+        revocation_res = None
         for evidence in launch.store.evidence(task.task_id):
-            if evidence.attempt_id == completed.attempt_id and evidence.kind == "provider_result":
-                evidence_id = evidence.evidence_id
+            if evidence.attempt_id == completed.attempt_id:
+                if evidence.kind == "provider_result":
+                    evidence_id = evidence.evidence_id
+                elif evidence.kind == "revocation_result":
+                    try:
+                        ev_data = json.loads(evidence.payload_json)
+                        if (
+                            ev_data.get("revocation_result") in (
+                                AttemptRevocationResult.CLEANUP_FAILED.value,
+                                AttemptRevocationResult.AUTHORITY_REVOKED_RESOURCE_CLEANUP_INCOMPLETE.value,
+                            )
+                            or ev_data.get("outcome") in (
+                                AttemptRevocationResult.CLEANUP_FAILED.value,
+                                AttemptRevocationResult.AUTHORITY_REVOKED_RESOURCE_CLEANUP_INCOMPLETE.value,
+                            )
+                            or "revocation_error" in ev_data
+                        ):
+                            cleanup_failed = True
+                            revocation_error = (
+                                ev_data.get("revocation_error")
+                                or ev_data.get("reasoning")
+                                or ev_data.get("reason")
+                            )
+                            revocation_res = (
+                                ev_data.get("revocation_result")
+                                or ev_data.get("outcome")
+                                or AttemptRevocationResult.CLEANUP_FAILED.value
+                            )
+                    except Exception:
+                        pass
         status = self._task_status(completed.status)
         metadata: dict[str, object] = {
             "dispatch_path": "persisted_controller",
@@ -329,6 +653,24 @@ class PersistedControllerDispatcher(Dispatcher):
         if completed.adapter_id is not None:
             metadata["adapter_id"] = completed.adapter_id
         error = None if status is TaskStatus.SUCCEEDED else completed.detail or completed.status.value
+
+        if cleanup_failed:
+            metadata["cleanup_failed"] = True
+            metadata["execution_status"] = completed.status.value
+            status = TaskStatus.FAILED
+            rev_outcome = (
+                revocation_res.value
+                if isinstance(revocation_res, AttemptRevocationResult)
+                else (revocation_res if isinstance(revocation_res, str) else AttemptRevocationResult.CLEANUP_FAILED.value)
+            )
+            metadata["revocation_result"] = rev_outcome
+            if revocation_error:
+                metadata["revocation_error"] = str(revocation_error)
+            cleanup_msg = f"revocation/cleanup failed: {rev_outcome}"
+            if revocation_error:
+                cleanup_msg = f"{cleanup_msg}: {revocation_error}"
+            error = f"{error}; {cleanup_msg}" if error else cleanup_msg
+
         return TaskResult(task.task_id, status, error, metadata)
 
     @staticmethod

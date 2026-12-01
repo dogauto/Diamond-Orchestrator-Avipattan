@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -52,7 +53,9 @@ def _profile_literal_path(path: Path) -> str:
 def read_only_profile(workspace: Path, runtime_dir: Path, provider: str = "omnirush",
                       owned_paths: tuple[str, ...] = (), *, network_access: str = "full",
                       restrict_workspace_reads: bool = False,
-                      allow_provider_state_writes: bool = True) -> str:
+                      allow_provider_state_writes: bool = True,
+                      settings_path: Path | None = None,
+                      ipc_socket_path: Path | None = None) -> str:
     if not workspace.is_dir() or not runtime_dir.is_absolute():
         raise ValidationError("sandbox profile paths must be valid directories/absolute paths")
     workspace_path = _profile_path(workspace)
@@ -60,6 +63,7 @@ def read_only_profile(workspace: Path, runtime_dir: Path, provider: str = "omnir
     state_paths = {
         "omnirush": (".omnirush", ".config/omnirush", ".cache/omnirush"),
         "claude": (".claude", ".cache/claude", ".config/claude"),
+        "freellmapi": (".claude", ".cache/claude", ".config/claude"),
         "codex": (".codex",), "copilot": (".copilot",),
         "gemini": (".gemini",), "antigravity": (".gemini/antigravity-cli", ".antigravity", ".config/agy", ".agy"),
     }
@@ -84,6 +88,14 @@ def read_only_profile(workspace: Path, runtime_dir: Path, provider: str = "omnir
             raise ValidationError("sandbox owned path escapes or grants the whole workspace")
         selector = "subpath" if target.is_dir() else "literal"
         grants.append(f'(allow file-write* ({selector} "{_profile_path(target)}"))')
+        if provider == "claude" and selector == "literal":
+            # Claude Write stages an atomic replacement beside the owned file.
+            # Grant only that file's staging namespace, never its parent directory.
+            # The writer uses process.pid and six random bytes encoded as hex.
+            nonce = "[0-9a-f]" * 12
+            pattern = "^" + re.escape(str(target)) + r"\.tmp\.[1-9][0-9]*\." + nonce + "$"
+            pattern = pattern.replace("\\", "\\\\").replace('"', '\\"')
+            grants.append(f'(allow file-write-create file-write-data file-write-mode file-write-unlink (regex "{pattern}"))')
     if provider == "claude" and allow_provider_state_writes:
         for name in (".claude.json", ".claude.json.lock"):
             grants.append(f'(allow file-write* (literal "{_profile_path(Path.home() / name)}"))')
@@ -97,13 +109,27 @@ def read_only_profile(workspace: Path, runtime_dir: Path, provider: str = "omnir
         network = '(allow network-outbound (remote ip "localhost:31415"))'
     else:
         network = ""
+    if ipc_socket_path is not None:
+        ipc_rules = [
+            f'(allow network-outbound (literal "{_profile_path(ipc_socket_path)}"))',
+            f'(allow file-read* (literal "{_profile_path(ipc_socket_path)}"))',
+            f'(allow file-write* (literal "{_profile_path(ipc_socket_path)}"))',
+        ]
+        if str(ipc_socket_path) != str(ipc_socket_path.resolve()):
+            ipc_rules.extend([
+                f'(allow network-outbound (literal "{_profile_literal_path(ipc_socket_path)}"))',
+                f'(allow file-read* (literal "{_profile_literal_path(ipc_socket_path)}"))',
+                f'(allow file-write* (literal "{_profile_literal_path(ipc_socket_path)}"))',
+            ])
+        network = (network + "\n" if network else "") + "\n".join(ipc_rules)
     loopback = '''(allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))''' if provider == "antigravity" else ""
     if restrict_workspace_reads:
+        diamond_src = Path(__file__).resolve().parent.parent
         allowed_reads = tuple(
             path for path in (
                 workspace.resolve(strict=True), runtime_dir.resolve(strict=True),
-                Path.home() / ".local", Path.home() / ".npm",
+                diamond_src, Path.home() / ".local", Path.home() / ".npm",
             ) if path.exists()
         )
         denied_reads = tuple(dict.fromkeys(
@@ -112,12 +138,19 @@ def read_only_profile(workspace: Path, runtime_dir: Path, provider: str = "omnir
                 runtime_dir.resolve(strict=True).parent,
             ) if path != Path("/") and path.exists()
         ))
+        literal_reads = []
+        if settings_path is not None:
+            literal_reads.append(f'(allow file-read* (literal "{_profile_path(settings_path)}"))')
+            if str(settings_path) != str(settings_path.resolve()):
+                literal_reads.append(f'(allow file-read* (literal "{_profile_literal_path(settings_path)}"))')
         read_rules = "(allow file-read*)\n" + "\n".join(
             f'(deny file-read* (subpath "{_profile_path(path)}"))' for path in denied_reads
-        ) + "\n" + "\n".join(
+        ) + "\n(allow file-read-metadata)\n" + "\n".join(
             f'(allow file-read* (subpath "{_profile_path(path)}"))'
             for path in allowed_reads
         )
+        if literal_reads:
+            read_rules += "\n" + "\n".join(literal_reads)
     else:
         read_rules = "(allow file-read*)"
     workspace_runtime_writes = f'(allow file-write* (subpath "{runtime_path}"))'
@@ -127,12 +160,12 @@ def read_only_profile(workspace: Path, runtime_dir: Path, provider: str = "omnir
 (deny default)
 (allow process-exec)
 (allow process-fork)
+(allow sysctl-read)
 {read_rules}
 {workspace_runtime_writes}
 {provider_paths}
 {owned_grants}
 (allow file-write* (literal "/dev/null"))
-(allow sysctl-read)
 {network}
 {loopback}
 (allow mach-lookup)
@@ -142,7 +175,9 @@ def read_only_profile(workspace: Path, runtime_dir: Path, provider: str = "omnir
 def prepare_read_only(workspace: Path, argv: tuple[str, ...], environment: dict[str, str],
                       provider: str = "omnirush", owned_paths: tuple[str, ...] = (), *,
                       network_access: str = "full", restrict_workspace_reads: bool = False,
-                      allow_provider_state_writes: bool = True) -> tuple[tuple[str, ...], Path]:
+                      allow_provider_state_writes: bool = True,
+                      settings_path: Path | None = None,
+                      ipc_socket_path: Path | None = None) -> tuple[tuple[str, ...], Path]:
     sandbox = executable()
     if sandbox is None:
         raise ValidationError("macOS sandbox-exec is unavailable; packet write policy cannot be enforced")
@@ -162,6 +197,8 @@ def prepare_read_only(workspace: Path, argv: tuple[str, ...], environment: dict[
             network_access=network_access,
             restrict_workspace_reads=restrict_workspace_reads,
             allow_provider_state_writes=allow_provider_state_writes,
+            settings_path=settings_path,
+            ipc_socket_path=ipc_socket_path,
         )
     except Exception:
         cleanup_runtime(cleanup_root)

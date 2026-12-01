@@ -151,6 +151,15 @@ class PolicyHookIntegrationTests(TestCase):
             f"Expected policy denial or IPC failure, got: {reason}"
         )
 
+    def test_ask_denied_when_controller_is_unavailable(self):
+        self.freellmapi_config.unlink()
+        response = self._run_hook(
+            "Task", {"prompt": "Review the report"}, with_ipc=True,
+            env_overrides={"DIAMOND_IPC_SOCKET_PATH": str(self.tmpdir / "absent.sock")},
+        )
+        self.assertEqual(self._decision(response), "deny")
+        self.assertIn("policy record could not be persisted", self._reason(response))
+
     def test_task_delegation_escalated(self):
         """Task tool (subagent delegation) without IPC fails closed."""
         response = self._run_hook("Task", {"prompt": "Do something", "description": "Subagent"})

@@ -97,6 +97,7 @@ def parser() -> argparse.ArgumentParser:
     workflow_create.add_argument("--owned-path", action="append", required=True)
     workflow_create.add_argument("--test", action="append", required=True, help="trusted TestCommand JSON: name, argv, timeout_seconds, output_limit")
     workflow_create.add_argument("--correction-limit", type=int)
+    workflow_create.add_argument("--deadline", type=int, help="per-provider-attempt deadline, capped at the controller limit")
     workflow_create.add_argument("--task-tag", action="append", default=[], help="versioned profile-pilot tag; requires --trial-opt-in")
     workflow_create.add_argument("--trial-opt-in", help="explicit registered profile trial ID; keeps execution gated until assignment dispatch exists")
     workflow_create.add_argument("--workflow-id")
@@ -111,10 +112,12 @@ def parser() -> argparse.ArgumentParser:
     workflow_step = workflow_commands.add_parser("step", help="explicitly invoke the routed Builder or Debugger for one step")
     workflow_step.add_argument("workflow_id")
     workflow_step.add_argument("--expected-revision", type=int, required=True)
+    workflow_step.add_argument("--use-learning", action="store_true", help="reuse reviewed context and allow one learning draft")
     for name in ("run", "resume"):
         command = workflow_commands.add_parser(name, help="invoke one bounded workflow step")
         command.add_argument("workflow_id")
         command.add_argument("--expected-revision", type=int, required=True)
+        command.add_argument("--use-learning", action="store_true", help="reuse reviewed context and allow one learning draft")
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     workflow_reconcile = workflow_commands.add_parser("reconcile", help="quarantine an interrupted step and retain ownership")
     workflow_reconcile.add_argument("workflow_id")
@@ -164,6 +167,7 @@ def parser() -> argparse.ArgumentParser:
     improvement_run = improvement_commands.add_parser("run")
     improvement_run.add_argument("workflow_id")
     improvement_run.add_argument("--expected-revision", type=int, required=True)
+    improvement_run.add_argument("--use-learning", action="store_true", help="reuse reviewed context and allow one learning draft")
     improvement_status = improvement_commands.add_parser("status")
     improvement_status.add_argument("workflow_id")
     improvement_events = improvement_commands.add_parser("events")
@@ -205,6 +209,7 @@ def parser() -> argparse.ArgumentParser:
     daily_analyze.add_argument("--max-candidates", type=int, default=5)
     daily_analyze.add_argument("--max-records", type=int, default=1000)
     daily_analyze.add_argument("--max-bytes", type=int, default=8 * 1024 * 1024)
+    daily_analyze.add_argument("--stage-learning", action="store_true", help="also stage learning drafts from recurring resolved tests")
     daily_disposition = daily_commands.add_parser("disposition", help="record a scoped, evidence-cited candidate decision")
     daily_disposition.add_argument("--signature", required=True)
     daily_disposition.add_argument("--source-digest", required=True)
@@ -288,12 +293,14 @@ def parser() -> argparse.ArgumentParser:
     approval_cancel.add_argument("--command-id", required=True)
     for command in (approval_list, approval_show, approval_approve, approval_deny, approval_cancel):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    from .learning_cli import add_learning_commands
+    add_learning_commands(commands)
     return root
 
 
 def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     paths = resolve_paths(args.project, args.config, args.state_dir)
-    needs_config = args.command not in {"migrate", "backup"}
+    needs_config = args.command not in {"migrate", "backup", "learning"}
     config = load_config(paths.config) if needs_config else None
     if args.command == "validate-config":
         assert config is not None
@@ -328,6 +335,9 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         assert config is not None
         return provider_command(args, paths, config)
     store = EventStore(paths.database)
+    if args.command == "learning":
+        from .learning_cli import learning_command
+        return learning_command(args, paths, store), 0
     if args.command == "approvals":
         from .approval_cli import approval_command
         return approval_command(args, paths, config)
@@ -369,8 +379,14 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if args.command == "daily-improve":
         from .daily_improve import analyze_ledger
         if args.daily_command == "analyze":
-            return analyze_ledger(store, args.window_hours, args.max_candidates, project=paths.project,
-                                  max_records=args.max_records, max_bytes=args.max_bytes).to_dict(), 0
+            report = analyze_ledger(store, args.window_hours, args.max_candidates, project=paths.project,
+                                    max_records=args.max_records, max_bytes=args.max_bytes).to_dict()
+            if args.stage_learning:
+                from .learning import LearningStore
+                from .learning_cli import stage_evidence_lessons
+                report["learning_drafts"] = stage_evidence_lessons(LearningStore(paths.state, paths.project),
+                                                                    report, args.max_candidates)
+            return report, 0
         from .improvement_evidence import record_disposition
         return {"disposition": record_disposition(store, paths.project, args.signature, args.source_digest,
                 args.status, args.reason, tuple(args.evidence_id), args.command_id, args.cooldown_hours)}, 0
@@ -395,6 +411,9 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             args.workflow_command = "step"
         from .workflow_cli import workflow_command
         assert config is not None
+        if getattr(args, "use_learning", False):
+            from .learning import LearningStore
+            return workflow_command(args, paths.config, config, store, learning=LearningStore(paths.state, paths.project))
         return workflow_command(args, paths.config, config, store)
     if args.command == "delivery":
         if args.delivery_command == "status":

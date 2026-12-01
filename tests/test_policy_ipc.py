@@ -75,6 +75,25 @@ class PolicyIPCContractTests(TestCase):
         self.assertEqual(restored.request_id, request.request_id)
         self.assertEqual(restored.decision, "allow")
 
+    def test_ask_requires_operation_digest_before_approval_lookup(self):
+        from diamond.errors import ValidationError
+
+        capability = generate_capability()
+        server = PolicyIPCServer(Path("/unused"), capability, "agent", "task", "attempt",
+                                 store=None, command_prefix="unit")
+        for value in (None, "", "incorrect"):
+            with self.subTest(value=value):
+                request = PolicyIPCRequest(
+                    version=1, request_id="request", capability=capability,
+                    agent_id="agent", session_id="session", task_id="task",
+                    attempt_id="attempt", tool_use_id="tool", tool_name="Write",
+                    decision="ask", risk_category="unknown", risk_severity="low",
+                    reasoning="approval required", timestamp="now",
+                    idempotency_key="unit", tool_input_hash=value,
+                )
+                with self.assertRaisesRegex(ValidationError, "ASK tool input hash"):
+                    server._record_policy_decision(request)
+
     def test_response_serialization(self):
         response = PolicyIPCResponse(
             version=1,
@@ -151,6 +170,78 @@ class PolicyIPCContractTests(TestCase):
         error = validate_ipc_request(request, correct_hash, "registered-agent", "t", None)
         self.assertIn("agent_id mismatch", str(error))
 
+    def test_session_id_mismatch_rejected(self):
+        request = PolicyIPCRequest(
+            version=1,
+            request_id="r",
+            capability="correct-cap",
+            agent_id="a",
+            session_id="wrong-session",
+            task_id="t",
+            attempt_id=None,
+            tool_use_id="tu",
+            tool_name="bash",
+            decision="allow",
+            risk_category="c",
+            risk_severity="s",
+            reasoning="r",
+            timestamp="t",
+            idempotency_key="i",
+        )
+        correct_hash = hash_capability("correct-cap")
+        error = validate_ipc_request(
+            request, correct_hash, "a", "t", None, registered_session_id="expected-session"
+        )
+        self.assertIn("session_id mismatch", str(error))
+
+    def test_task_id_mismatch_rejected(self):
+        request = PolicyIPCRequest(
+            version=1,
+            request_id="r",
+            capability="correct-cap",
+            agent_id="a",
+            session_id="s",
+            task_id="wrong-task",
+            attempt_id=None,
+            tool_use_id="tu",
+            tool_name="bash",
+            decision="allow",
+            risk_category="c",
+            risk_severity="s",
+            reasoning="r",
+            timestamp="t",
+            idempotency_key="i",
+        )
+        correct_hash = hash_capability("correct-cap")
+        error = validate_ipc_request(
+            request, correct_hash, "a", "expected-task", None, registered_session_id="s"
+        )
+        self.assertIn("task_id mismatch", str(error))
+
+    def test_attempt_id_mismatch_rejected(self):
+        request = PolicyIPCRequest(
+            version=1,
+            request_id="r",
+            capability="correct-cap",
+            agent_id="a",
+            session_id="s",
+            task_id="t",
+            attempt_id="wrong-attempt",
+            tool_use_id="tu",
+            tool_name="bash",
+            decision="allow",
+            risk_category="c",
+            risk_severity="s",
+            reasoning="r",
+            timestamp="t",
+            idempotency_key="i",
+        )
+        correct_hash = hash_capability("correct-cap")
+        error = validate_ipc_request(
+            request, correct_hash, "a", "t", "expected-attempt", registered_session_id="s"
+        )
+        self.assertIn("attempt_id mismatch", str(error))
+
     def test_empty_request_rejected(self):
         request = PolicyIPCRequest(
             version=1,
@@ -174,6 +265,71 @@ class PolicyIPCContractTests(TestCase):
         self.assertIn("missing required fields", str(error))
 
 
+class PolicyIPCApprovalTests(TestCase):
+    def setUp(self):
+        from diamond.store import EventStore
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        self.store = EventStore(root / "ledger.sqlite3")
+        capability = generate_capability()
+        self.server = PolicyIPCServer(root / "policy.sock", capability, "agent", "task",
+                                      "attempt", self.store, "contract")
+        self.request = PolicyIPCRequest(
+            version=1, request_id="request", capability=capability, agent_id="agent",
+            session_id="session", task_id="task", attempt_id="attempt",
+            tool_use_id="tool", tool_name="Write", decision="ask", risk_category="unknown",
+            risk_severity="low", reasoning="approval required", timestamp="now",
+            idempotency_key="unit", tool_input_hash="a" * 64,
+        )
+
+    def _pending_approval(self):
+        from diamond.errors import ValidationError
+
+        with self.assertRaisesRegex(ValidationError, "No valid approval"):
+            self.server._record_policy_decision(self.request)
+        approvals = self.store.list_approvals()
+        self.assertEqual(len(approvals), 1)
+        self.assertEqual(approvals[0]["approval_status"], "PENDING")
+        self.assertEqual(approvals[0]["tool_input_hash"], self.request.tool_input_hash)
+        return approvals[0]["approval_id"]
+
+    def test_pending_request_persists_and_approved_request_is_single_use(self):
+        from diamond.errors import ValidationError
+
+        approval_id = self._pending_approval()
+        self.assertEqual(self._pending_approval(), approval_id)
+        self.store.resolve_approval(approval_id, "APPROVED", "operator", command_id="approve")
+        self.server._record_policy_decision(self.request)
+        self.assertEqual(self.store.get_approval(approval_id)["approval_status"], "CONSUMED")
+        with self.assertRaisesRegex(ValidationError, "No valid approval"):
+            self.server._record_policy_decision(self.request)
+        with self.store._connection(write=False) as connection:
+            rows = connection.execute(
+                "SELECT event_type, payload_json FROM agent_runtime_events WHERE entity_type='policy_decision'"
+            ).fetchall()
+        self.assertEqual([row["event_type"] for row in rows], ["ALLOW"])
+        self.assertEqual(json.loads(rows[0]["payload_json"])["approval_id"], approval_id)
+
+    def test_approval_at_expiry_cannot_be_consumed(self):
+        from unittest.mock import patch
+        from diamond.errors import ValidationError
+
+        approval_id = self._pending_approval()
+        self.store.resolve_approval(approval_id, "APPROVED", "operator", command_id="approve")
+        expiry = self.store.get_approval(approval_id)["expires_at"]
+        with patch("diamond.policy_ipc.utc_now", return_value=expiry):
+            with self.assertRaisesRegex(ValidationError, "No valid approval"):
+                self.server._record_policy_decision(self.request)
+        self.assertEqual(self.store.get_approval(approval_id)["approval_status"], "APPROVED")
+        with self.store._connection(write=False) as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM agent_runtime_events WHERE entity_type='policy_decision'"
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
+
+
 class PolicyIPCSocketTests(TestCase):
     """Test socket lifecycle and stale socket handling."""
 
@@ -194,6 +350,13 @@ class PolicyIPCSocketTests(TestCase):
             # This will fail to bind but demonstrates it would clean up old sockets
             # We just verify the path doesn't conflict
             self.assertTrue(sock_path.exists())
+
+    def test_socket_path_length_within_limits(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            attempt_id = "a" * 32
+            sock_name = f"dmd_{attempt_id[:12]}.sock"
+            sock_path = Path(tmpdir) / sock_name
+            self.assertLess(len(str(sock_path).encode("utf-8")), 104)
 
 
 class PolicyIPCIntegrationTests(TestCase):
@@ -281,6 +444,56 @@ class PolicyIPCIntegrationTests(TestCase):
         store = MockStore()
         result = asyncio.run(self._run_server_and_client(store))
         self.assertTrue(result)
+
+    def test_attempt_id_mismatch_rejected_by_server(self):
+        """End-to-end test proving mismatch between request attempt_id and server registered attempt_id is rejected."""
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                sock_path = Path(tmpdir) / "ipc.sock"
+                cap = generate_capability()
+
+                server = PolicyIPCServer(
+                    socket_path=sock_path,
+                    capability=cap,
+                    agent_id="agent-1",
+                    task_id="task-1",
+                    attempt_id="registered-attempt-123",
+                    store=MockStore(),
+                    command_prefix="test",
+                )
+
+                try:
+                    await server.start()
+                    client = PolicyIPCClient(sock_path, cap, timeout=2.0)
+
+                    # Request carrying a mismatched attempt_id (e.g. from wrong hook settings)
+                    request = PolicyIPCRequest(
+                        version=1,
+                        request_id="req-mismatch",
+                        capability=cap,
+                        agent_id="agent-1",
+                        session_id="sess-1",
+                        task_id="task-1",
+                        attempt_id="forged-or-mismatched-attempt-999",
+                        tool_use_id="tool-1",
+                        tool_name="Read",
+                        decision="allow",
+                        risk_category="none",
+                        risk_severity="none",
+                        reasoning="test read",
+                        timestamp="2026-01-01T00:00:00Z",
+                        idempotency_key="idem-mismatch",
+                    )
+
+                    response = await client.send_decision(request)
+                    self.assertFalse(response.success)
+                    self.assertIn("attempt_id mismatch", response.error)
+                    self.assertIn("registered-attempt-123", response.error)
+                    self.assertIn("forged-or-mismatched-attempt-999", response.error)
+                finally:
+                    await server.stop()
+
+        asyncio.run(_run())
 
 
 class PolicyIPCServerContextTests(TestCase):

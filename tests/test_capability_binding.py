@@ -125,12 +125,12 @@ class CapabilityBindingTests(ProjectCase):
             connection.execute("PRAGMA user_version=11")
         migrated = EventStore(database)
         self.assertEqual(migrated.migrate(), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 15)
+        self.assertEqual(SCHEMA_VERSION, 16)
         with closing(sqlite3.connect(database)) as connection:
             names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
             self.assertIn("capability_bindings", names)
             self.assertIn("capability_usage", names)
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 16)
 
 
 if __name__ == "__main__":

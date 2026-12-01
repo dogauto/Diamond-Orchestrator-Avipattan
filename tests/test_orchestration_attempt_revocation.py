@@ -17,9 +17,16 @@ from typing import Any
 from unittest.mock import MagicMock
 
 from diamond.config import parse_config
-from diamond.domain import Provider, Role, TaskSpec
+from diamond.domain import Provider, Role, TaskSpec, TaskStatus
 from diamond.evidence import AttemptStatus
-from diamond.orchestration import OrchestrationRuntime, OrchestrationLifecycle, _trusted_launches, run_declarative_graph, orchestrate_command
+from diamond.orchestration import (
+    DeclarativeLaunch,
+    OrchestrationRuntime,
+    OrchestrationLifecycle,
+    _trusted_launches,
+    run_declarative_graph,
+    orchestrate_command,
+)
 from diamond.owner import project_owner
 from diamond.packets import OutputContract, PacketContext, TaskPacket
 from diamond.policy_ipc import AttemptRevocationResult, PolicyIPCServerContext, validate_ipc_request, generate_capability, hash_capability_full
@@ -773,3 +780,692 @@ class FBindingPersistenceTests(_Fixture):
         self.assertEqual(outcomes["att-f43"], AttemptRevocationResult.ALREADY_REVOKED)
         # cleanup_failed_ids reflects the latest retry outcome
         self.assertEqual(lc.cleanup_failed_ids(), (("att-f43", AttemptRevocationResult.ALREADY_REVOKED),))
+
+
+# ── G. Trusted Launches & Controller Dispatcher Integration ────────────────
+
+class GTrustedLaunchesDispatcherIntegrationTests(_Fixture):
+    """Integration tests exercising real _trusted_launches() and PersistedControllerDispatcher path."""
+
+    def _setup_pipeline(self, spec: TaskSpec, attempt_id: str, adapter: CountingAdapter):
+        packet_id = self.prepare(spec, attempt_id, adapter)
+        bootstrap_ipc = PolicyIPCServerContext(
+            socket_path=self._new_socket("bootstrap"),
+            store=self.store,
+            agent_id="controller",
+            task_id="controller-task",
+            attempt_id=None,
+            command_prefix="bootstrap",
+        )
+        bootstrap_ipc.start()
+        self.lifecycle.ipc_context = bootstrap_ipc
+        descriptors = {
+            spec.task_id: DeclarativeLaunch(
+                spec.task_id, "synthetic-cli", adapter.adapter_id, packet_id
+            )
+        }
+        launches = _trusted_launches(
+            {spec.task_id: spec},
+            descriptors,
+            self.store,
+            self.runtime,
+            "test-owner",
+            1,
+            _allow_synthetic_test=True,
+        )
+        launch = launches[spec.task_id]
+        from diamond.controller_dispatcher import PersistedControllerDispatcher
+        dispatcher = PersistedControllerDispatcher(launches, resume_completed=True)
+        return launch, dispatcher, bootstrap_ipc
+
+    def test_terminal_state_succeeded_revokes_and_single_evidence(self) -> None:
+        """Terminal state SUCCEEDED: authority revoked, capability rejected, exactly 1 revocation record."""
+        spec = TaskSpec("1" * 32, "success integration", Role.QA, Provider.CLAUDE)
+        attempt_id = "2" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            # Verify attempt is registered and active before execution
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            result = dispatcher.dispatch(spec)
+            self.assertEqual(result.status.value, "SUCCEEDED")
+
+            # 1. Authority revoked from lifecycle
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            # 2. Exactly one revocation_result evidence record persisted to store
+            ev_records = self.store.evidence(spec.task_id)
+            rev_records = [e for e in ev_records if e.kind == "revocation_result"]
+            self.assertEqual(len(rev_records), 1)
+            self.assertEqual(rev_records[0].attempt_id, attempt_id)
+            rev_data = json.loads(rev_records[0].payload_json)
+            self.assertEqual(rev_data["attempt_id"], attempt_id)
+            self.assertEqual(rev_data["outcome"], "revoked")
+
+            # 3. IPC capabilities rejected after revocation
+            from diamond.policy_ipc import PolicyIPCClient, PolicyIPCRequest
+            client = PolicyIPCClient(launch.ipc_socket_path, launch.ipc_capability, timeout=1.0)
+            req = PolicyIPCRequest(
+                version=1,
+                request_id="post-revocation-req",
+                capability=launch.ipc_capability,
+                agent_id=launch.agent_id or "unknown",
+                session_id=launch.session_id or "unknown",
+                task_id=spec.task_id,
+                attempt_id=attempt_id,
+                tool_use_id="tu-1",
+                tool_name="Read",
+                decision="allow",
+                risk_category="none",
+                risk_severity="none",
+                reasoning="test post revocation",
+                timestamp=utc_now(),
+                idempotency_key="key-post-rev",
+            )
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+        finally:
+            bootstrap.stop()
+
+    def test_terminal_state_failed_revokes_and_single_evidence(self) -> None:
+        """Terminal state FAILED: authority revoked, capability rejected, exactly 1 revocation record."""
+        spec = TaskSpec("3" * 32, "failed integration", Role.QA, Provider.CLAUDE)
+        attempt_id = "4" * 32
+        adapter = _make_adapter(ExecutionOutcome.FAILED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            result = dispatcher.dispatch(spec)
+            self.assertEqual(result.status.value, "FAILED")
+
+            # 1. Authority revoked
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            # 2. Exactly one revocation record
+            ev_records = self.store.evidence(spec.task_id)
+            rev_records = [e for e in ev_records if e.kind == "revocation_result"]
+            self.assertEqual(len(rev_records), 1)
+            self.assertEqual(rev_records[0].attempt_id, attempt_id)
+
+            # 3. Capability rejected
+            from diamond.policy_ipc import PolicyIPCClient, PolicyIPCRequest
+            client = PolicyIPCClient(launch.ipc_socket_path, launch.ipc_capability, timeout=1.0)
+            req = PolicyIPCRequest(
+                version=1,
+                request_id="post-fail-req",
+                capability=launch.ipc_capability,
+                agent_id=launch.agent_id or "unknown",
+                session_id=launch.session_id or "unknown",
+                task_id=spec.task_id,
+                attempt_id=attempt_id,
+                tool_use_id="tu-1",
+                tool_name="Read",
+                decision="allow",
+                risk_category="none",
+                risk_severity="none",
+                reasoning="test post fail",
+                timestamp=utc_now(),
+                idempotency_key="key-post-fail",
+            )
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+        finally:
+            bootstrap.stop()
+
+    def test_terminal_state_exception_revokes_and_single_evidence(self) -> None:
+        """Terminal state EXCEPTION: authority revoked, capability rejected, exactly 1 revocation record."""
+        spec = TaskSpec("5" * 32, "exception integration", Role.QA, Provider.CLAUDE)
+        attempt_id = "6" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            from unittest.mock import patch
+            with patch.object(launch.provider_gateway, "execute", side_effect=RuntimeError("injected execution fault")):
+                with self.assertRaises(RuntimeError):
+                    dispatcher.dispatch(spec)
+
+            # 1. Authority revoked even after exception
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            # 2. Exactly one revocation evidence record persisted to store
+            ev_records = self.store.evidence(spec.task_id)
+            rev_records = [e for e in ev_records if e.kind == "revocation_result"]
+            self.assertEqual(len(rev_records), 1)
+            self.assertEqual(rev_records[0].attempt_id, attempt_id)
+
+            # 3. Capability rejected
+            from diamond.policy_ipc import PolicyIPCClient, PolicyIPCRequest
+            client = PolicyIPCClient(launch.ipc_socket_path, launch.ipc_capability, timeout=1.0)
+            req = PolicyIPCRequest(
+                version=1,
+                request_id="post-exc-req",
+                capability=launch.ipc_capability,
+                agent_id=launch.agent_id or "unknown",
+                session_id=launch.session_id or "unknown",
+                task_id=spec.task_id,
+                attempt_id=attempt_id,
+                tool_use_id="tu-1",
+                tool_name="Read",
+                decision="allow",
+                risk_category="none",
+                risk_severity="none",
+                reasoning="test post exc",
+                timestamp=utc_now(),
+                idempotency_key="key-post-exc",
+            )
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+        finally:
+            bootstrap.stop()
+
+    def test_trusted_launches_contains_correct_lifecycle_instance(self) -> None:
+        """Requirement 1: Verify actual object returned by _trusted_launches() contains correct lifecycle."""
+        spec = TaskSpec("7" * 32, "lifecycle wiring verification", Role.QA, Provider.CLAUDE)
+        attempt_id = "8" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            # 1. Verify PersistedLaunch receives lifecycle=runtime.lifecycle (not None)
+            self.assertIsNotNone(launch.lifecycle)
+            self.assertIs(launch.lifecycle, self.runtime.lifecycle)
+            self.assertIs(launch.lifecycle, self.lifecycle)
+
+            # 2. Exercise the actual PersistedControllerDispatcher path
+            result = dispatcher.dispatch(spec)
+            self.assertEqual(result.status.value, "SUCCEEDED")
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+        finally:
+            bootstrap.stop()
+
+
+# ── H. Failure-Injection Revocation Tests (A - H) ───────────────────────────
+
+class HRevocationFailureInjectionTests(_Fixture):
+    """Failure-injection tests verifying non-silent revocation failure (A - H)."""
+
+    def _setup_pipeline(self, spec: TaskSpec, attempt_id: str, adapter: CountingAdapter):
+        packet_id = self.prepare(spec, attempt_id, adapter)
+        bootstrap_ipc = PolicyIPCServerContext(
+            socket_path=self._new_socket("bootstrap-h"),
+            store=self.store,
+            agent_id="controller",
+            task_id="controller-task",
+            attempt_id=None,
+            command_prefix="bootstrap-h",
+        )
+        bootstrap_ipc.start()
+        self.lifecycle.ipc_context = bootstrap_ipc
+        descriptors = {
+            spec.task_id: DeclarativeLaunch(
+                spec.task_id, "synthetic-cli", adapter.adapter_id, packet_id
+            )
+        }
+        launches = _trusted_launches(
+            {spec.task_id: spec},
+            descriptors,
+            self.store,
+            self.runtime,
+            "test-owner",
+            1,
+            _allow_synthetic_test=True,
+        )
+        launch = launches[spec.task_id]
+        from diamond.controller_dispatcher import PersistedControllerDispatcher
+        dispatcher = PersistedControllerDispatcher(launches, resume_completed=True)
+        return launch, dispatcher, bootstrap_ipc
+
+    def _make_client_request(self, launch, spec, attempt_id, req_id="test-req"):
+        from diamond.policy_ipc import PolicyIPCClient, PolicyIPCRequest
+        client = PolicyIPCClient(launch.ipc_socket_path, launch.ipc_capability, timeout=1.0)
+        req = PolicyIPCRequest(
+            version=1,
+            request_id=req_id,
+            capability=launch.ipc_capability,
+            agent_id=launch.agent_id or "unknown",
+            session_id=launch.session_id or "unknown",
+            task_id=spec.task_id,
+            attempt_id=attempt_id,
+            tool_use_id="tu-1",
+            tool_name="Read",
+            decision="allow",
+            risk_category="none",
+            risk_severity="none",
+            reasoning="test post revocation",
+            timestamp=utc_now(),
+            idempotency_key=f"key-{req_id}",
+        )
+        return client, req
+
+    def test_failure_injection_A_revoke_raises_during_successful_execution(self) -> None:
+        """A: Successful execution + revocation failure => TaskStatus.FAILED.
+        Task result must NOT claim success when security postcondition fails.
+        """
+        from unittest.mock import patch
+        spec = TaskSpec("a" * 32, "success revocation failure", Role.QA, Provider.CLAUDE)
+        attempt_id = "b" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            with patch.object(OrchestrationLifecycle, "revoke_attempt", side_effect=RuntimeError("simulated revocation crash during success")):
+                result = dispatcher.dispatch(spec)
+
+            # Requirement 1: Overall task status MUST NOT claim success; return FAILED
+            self.assertEqual(result.status, TaskStatus.FAILED)
+            self.assertNotEqual(result.status, TaskStatus.SUCCEEDED)
+
+            # Requirement 1: Original execution outcome preserved separately in metadata
+            self.assertEqual(result.metadata.get("execution_status"), "SUCCEEDED")
+
+            # Requirement 1: Preserve cleanup_failed=True, revocation_result="cleanup_failed", and error
+            self.assertTrue(result.metadata.get("cleanup_failed"))
+            self.assertEqual(result.metadata.get("revocation_result"), "cleanup_failed")
+            self.assertIn("simulated revocation crash during success", str(result.metadata.get("revocation_error")))
+            self.assertIsNotNone(result.error)
+            self.assertIn("cleanup", result.error.lower())
+            self.assertEqual(self.lifecycle._cleanup_failed.get(attempt_id), AttemptRevocationResult.CLEANUP_FAILED)
+
+            # D: IPC shutdown still occurs
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+            self.assertFalse(launch.ipc_socket_path.exists())
+
+            # E: Old capability is rejected after shutdown
+            client, req = self._make_client_request(launch, spec, attempt_id, "req-succ-fail")
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+
+            # H: Exactly one revocation evidence record written, no duplicates
+            rev_records = [e for e in self.store.evidence(spec.task_id) if e.kind == "revocation_result"]
+            self.assertEqual(len(rev_records), 1)
+            self.assertEqual(rev_records[0].attempt_id, attempt_id)
+            rev_payload = json.loads(rev_records[0].payload_json)
+            self.assertEqual(rev_payload["outcome"], "cleanup_failed")
+            self.assertIn("simulated revocation crash during success", rev_payload.get("reasoning", ""))
+        finally:
+            bootstrap.stop()
+
+    def test_failure_injection_B_revoke_raises_during_failed_execution(self) -> None:
+        """B: Failed execution + revocation failure."""
+        from unittest.mock import patch
+        spec = TaskSpec("c" * 32, "failed execution revocation failure", Role.QA, Provider.CLAUDE)
+        attempt_id = "d" * 32
+        adapter = _make_adapter(ExecutionOutcome.FAILED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            with patch.object(OrchestrationLifecycle, "revoke_attempt", side_effect=RuntimeError("simulated revocation crash during failure")):
+                result = dispatcher.dispatch(spec)
+
+            # Overall task status is FAILED
+            self.assertEqual(result.status, TaskStatus.FAILED)
+            self.assertEqual(result.metadata.get("execution_status"), "FAILED")
+
+            # Cleanup failure is visible
+            self.assertTrue(result.metadata.get("cleanup_failed"))
+            self.assertEqual(result.metadata.get("revocation_result"), "cleanup_failed")
+            self.assertIn("simulated revocation crash during failure", str(result.metadata.get("revocation_error")))
+            self.assertIsNotNone(result.error)
+            self.assertEqual(self.lifecycle._cleanup_failed.get(attempt_id), AttemptRevocationResult.CLEANUP_FAILED)
+
+            # D: IPC shutdown still occurs
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+            self.assertFalse(launch.ipc_socket_path.exists())
+
+            # E: Old capability is rejected after shutdown
+            client, req = self._make_client_request(launch, spec, attempt_id, "req-fail-fail")
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+
+            # H: Exactly one revocation evidence record written, no duplicates
+            rev_records = [e for e in self.store.evidence(spec.task_id) if e.kind == "revocation_result"]
+            self.assertEqual(len(rev_records), 1)
+            self.assertEqual(rev_records[0].attempt_id, attempt_id)
+            rev_payload = json.loads(rev_records[0].payload_json)
+            self.assertEqual(rev_payload["outcome"], "cleanup_failed")
+            self.assertIn("simulated revocation crash during failure", rev_payload.get("reasoning", ""))
+        finally:
+            bootstrap.stop()
+
+    def test_failure_injection_C_revoke_raises_when_execution_itself_raises(self) -> None:
+        """C: Execution exception + revocation failure => exact original exception preserved
+        with clear secondary cleanup-failure diagnostic visible even when evidence persistence fails.
+        """
+        from unittest.mock import patch
+        spec = TaskSpec("e" * 32, "execution exception revocation failure", Role.QA, Provider.CLAUDE)
+        attempt_id = "f" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            orig_exc = RuntimeError("primary execution explosion")
+            orig_record = launch.store.record_evidence
+
+            def fail_revocation_record(record, command_id):
+                if record.kind == "revocation_result":
+                    raise RuntimeError("simulated evidence write failure during exc")
+                return orig_record(record, command_id)
+
+            # Simulate both execution failure, revocation failure, AND evidence persistence failure
+            with patch.object(launch.store, "record_evidence", side_effect=fail_revocation_record):
+                with patch.object(launch.provider_gateway, "execute", side_effect=orig_exc):
+                    with patch.object(OrchestrationLifecycle, "revoke_attempt", side_effect=RuntimeError("secondary revocation explosion")):
+                        with self.assertRaises(RuntimeError) as cm:
+                            dispatcher.dispatch(spec)
+
+            # Requirement 3: Re-raise the exact original execution exception (object identity)
+            self.assertIs(cm.exception, orig_exc)
+            self.assertEqual(str(cm.exception), "primary execution explosion")
+
+            # Requirement 3: Attach clear secondary cleanup diagnostic without replacing original exception
+            self.assertTrue(hasattr(cm.exception, "__notes__") and len(cm.exception.__notes__) > 0)
+            notes_str = " ".join(str(n) for n in cm.exception.__notes__)
+            self.assertIn("secondary revocation explosion", notes_str)
+
+            # Observable attributes ensure operator can discover cleanup failure even if evidence persistence failed
+            self.assertIn("secondary revocation explosion", getattr(cm.exception, "cleanup_failure", ""))
+            self.assertIn(attempt_id, getattr(cm.exception, "cleanup_diagnostics", ""))
+
+            # D: IPC shutdown still occurs
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+            self.assertFalse(launch.ipc_socket_path.exists())
+
+            # E: Old capability is rejected after shutdown
+            client, req = self._make_client_request(launch, spec, attempt_id, "req-exc-fail")
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+
+            # F: Cleanup failure is visible in lifecycle
+            self.assertEqual(self.lifecycle._cleanup_failed.get(attempt_id), AttemptRevocationResult.CLEANUP_FAILED)
+        finally:
+            bootstrap.stop()
+
+    def test_failure_injection_D_emergency_transport_shutdown_itself_raises(self) -> None:
+        """D: Emergency transport shutdown itself raises an exception."""
+        from unittest.mock import patch
+        spec = TaskSpec("3" * 32, "transport shutdown failure", Role.QA, Provider.CLAUDE)
+        attempt_id = "4" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+            launch_ctx = self.lifecycle.attempt_ipc_contexts[attempt_id]
+
+            with patch.object(OrchestrationLifecycle, "revoke_attempt", side_effect=RuntimeError("simulated revoke crash")):
+                with patch.object(launch_ctx, "_stop_transport", side_effect=RuntimeError("transport shutdown explosion")):
+                    result = dispatcher.dispatch(spec)
+
+            # Overall task status must be FAILED, not SUCCEEDED
+            self.assertEqual(result.status, TaskStatus.FAILED)
+            self.assertEqual(result.metadata.get("execution_status"), "SUCCEEDED")
+            self.assertTrue(result.metadata.get("cleanup_failed"))
+
+            # Both original revoke error and emergency transport error are visible
+            rev_err = str(result.metadata.get("revocation_error"))
+            self.assertIn("simulated revoke crash", rev_err)
+            self.assertIn("transport shutdown explosion", rev_err)
+
+            # Socket cleanup STILL occurred
+            self.assertFalse(launch.ipc_socket_path.exists())
+
+            # Old capability is rejected
+            client, req = self._make_client_request(launch, spec, attempt_id, "req-d")
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+        finally:
+            bootstrap.stop()
+
+    def test_failure_injection_E_persistent_ipc_binding_revocation_itself_raises(self) -> None:
+        """E: Persistent IPC binding revocation itself raises."""
+        from unittest.mock import patch
+        spec = TaskSpec("5" * 32, "binding revocation failure", Role.QA, Provider.CLAUDE)
+        attempt_id = "6" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            with patch.object(OrchestrationLifecycle, "revoke_attempt", side_effect=RuntimeError("simulated revoke crash")):
+                with patch.object(launch.store, "revoke_policy_ipc_binding", side_effect=RuntimeError("database locked binding fail")):
+                    result = dispatcher.dispatch(spec)
+
+            # Overall task status must be FAILED, not SUCCEEDED
+            self.assertEqual(result.status, TaskStatus.FAILED)
+            self.assertEqual(result.metadata.get("execution_status"), "SUCCEEDED")
+            self.assertTrue(result.metadata.get("cleanup_failed"))
+
+            # Binding failure is collected and visible
+            rev_err = str(result.metadata.get("revocation_error"))
+            self.assertIn("simulated revoke crash", rev_err)
+            self.assertIn("database locked binding fail", rev_err)
+
+            # Socket cleanup STILL occurred
+            self.assertFalse(launch.ipc_socket_path.exists())
+
+            # Old capability is rejected
+            client, req = self._make_client_request(launch, spec, attempt_id, "req-e")
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+        finally:
+            bootstrap.stop()
+
+    def test_failure_injection_F_evidence_write_fails_shutdown_still_occurs_and_write_failure_visible(self) -> None:
+        """F: Evidence write fails, but IPC shutdown still occurs and the write failure is visible."""
+        from unittest.mock import patch
+        spec = TaskSpec("0" * 32, "evidence failure does not block IPC stop", Role.QA, Provider.CLAUDE)
+        attempt_id = "9" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            orig_record = launch.store.record_evidence
+            def fail_revocation_record(record, command_id):
+                if record.kind == "revocation_result":
+                    raise RuntimeError("disk full revocation evidence write failed")
+                return orig_record(record, command_id)
+
+            with patch.object(launch.store, "record_evidence", side_effect=fail_revocation_record):
+                with patch.object(OrchestrationLifecycle, "revoke_attempt", side_effect=RuntimeError("revocation crash")):
+                    result = dispatcher.dispatch(spec)
+
+            # IPC shutdown still occurs even if evidence write failed
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+            self.assertFalse(launch.ipc_socket_path.exists())
+
+            # Old capability is rejected after shutdown
+            client, req = self._make_client_request(launch, spec, attempt_id, "req-ev-fail")
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+
+            # Overall task status must be FAILED, not SUCCEEDED
+            self.assertEqual(result.status, TaskStatus.FAILED)
+            self.assertEqual(result.metadata.get("execution_status"), "SUCCEEDED")
+            self.assertTrue(result.metadata.get("cleanup_failed"))
+            self.assertEqual(result.metadata.get("revocation_result"), "cleanup_failed")
+
+            # Write failure is visible
+            write_err_msg = str(result.metadata.get("evidence_write_error", "")) + str(result.error)
+            self.assertIn("disk full revocation evidence write failed", write_err_msg)
+        finally:
+            bootstrap.stop()
+
+    def test_failure_injection_G_already_established_connection_rejected_by_server_authorization_barrier(self) -> None:
+        """G: Existing capability cannot authorize a request after cleanup, including
+        an already-established connection where the IPC protocol permits testing it.
+        Do not claim that a socket unlink alone proves capability invalidation.
+        Test the server-side authorization barrier as well.
+        """
+        spec = TaskSpec("1" * 32, "authorization barrier test", Role.QA, Provider.CLAUDE)
+        attempt_id = "2" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+            launch_ctx = self.lifecycle.attempt_ipc_contexts[attempt_id]
+            self.assertIsNotNone(launch_ctx)
+            server = launch_ctx.server
+            self.assertIsNotNone(server)
+
+            async def _exercise_already_established_connection():
+                # 1. Establish connection while server is running and active
+                reader, writer = await asyncio.open_unix_connection(str(launch.ipc_socket_path))
+
+                # 2. Trigger emergency cleanup with transport shutdown delayed so
+                # the Unix server remains open and we explicitly test the in-memory authorization barrier
+                from unittest.mock import patch
+                with patch.object(launch_ctx, "_stop_transport", side_effect=RuntimeError("transport stuck")):
+                    dispatcher._emergency_ipc_cleanup(launch, attempt_id)
+
+                # Server-side in-memory authorization barrier is now active
+                self.assertTrue(server.is_revoked())
+
+                # 3. Send request over the ALREADY-ESTABLISHED connection
+                _, req = self._make_client_request(launch, spec, attempt_id, "req-already-connected")
+                writer.write(req.to_json().encode() + b"\n")
+                await writer.drain()
+
+                # 4. Read response from server
+                from diamond.policy_ipc import PolicyIPCResponse
+                data = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+                resp = PolicyIPCResponse.from_json(data.decode().strip())
+
+                writer.close()
+                await writer.wait_closed()
+                return resp
+
+            resp = asyncio.run(_exercise_already_established_connection())
+
+            # Server-side authorization barrier MUST reject the request even on open socket
+            self.assertFalse(resp.success)
+            self.assertEqual(resp.error, "attempt capability revoked")
+
+            # Clean up transport for real
+            launch_ctx._stop_transport()
+            if launch.ipc_socket_path.exists():
+                launch.ipc_socket_path.unlink(missing_ok=True)
+
+            # 5. Subsequent connection attempts after full cleanup also fail
+            client, req = self._make_client_request(launch, spec, attempt_id, "req-post-cleanup")
+            response = asyncio.run(client.send_decision(req))
+            self.assertFalse(response.success)
+        finally:
+            bootstrap.stop()
+
+    def test_failure_injection_H_exactly_one_revocation_evidence_record_when_persistence_works(self) -> None:
+        """H: Exactly one revocation evidence record when persistence works."""
+        spec = TaskSpec("9" * 32, "exactly one revocation record test", Role.QA, Provider.CLAUDE)
+        attempt_id = "a" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            self.assertIn(attempt_id, self.lifecycle.active_attempt_ids())
+
+            result = dispatcher.dispatch(spec)
+            self.assertEqual(result.status, TaskStatus.SUCCEEDED)
+
+            # Exactly one revocation evidence record written, no duplicates
+            rev_records = [e for e in self.store.evidence(spec.task_id) if e.kind == "revocation_result"]
+            self.assertEqual(len(rev_records), 1)
+            self.assertEqual(rev_records[0].attempt_id, attempt_id)
+            rev_payload = json.loads(rev_records[0].payload_json)
+            self.assertEqual(rev_payload["outcome"], AttemptRevocationResult.REVOKED.value)
+        finally:
+            bootstrap.stop()
+
+    def test_failure_injection_I_trusted_launches_returns_persisted_launch_with_lifecycle(self) -> None:
+        """I: The actual _trusted_launches() path returns a PersistedLaunch containing
+        lifecycle is runtime.lifecycle.
+        """
+        spec = TaskSpec("7" * 32, "lifecycle wiring verification", Role.QA, Provider.CLAUDE)
+        attempt_id = "8" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            from diamond.controller_dispatcher import PersistedLaunch
+            self.assertIsInstance(launch, PersistedLaunch)
+            self.assertIsNotNone(launch.lifecycle)
+            self.assertIs(launch.lifecycle, self.runtime.lifecycle)
+            self.assertIs(launch.lifecycle, self.lifecycle)
+
+            result = dispatcher.dispatch(spec)
+            self.assertEqual(result.status, TaskStatus.SUCCEEDED)
+            self.assertNotIn(attempt_id, self.lifecycle.active_attempt_ids())
+        finally:
+            bootstrap.stop()
+
+    def test_resume_terminal_with_cleanup_failed_returns_failed_and_does_not_execute(self) -> None:
+        """Terminal resume: when underlying attempt is SUCCEEDED but revocation/cleanup failed,
+        dispatch with resume_completed=True must return FAILED, preserve execution_status="SUCCEEDED",
+        mark cleanup_failed=True, keep cleanup diagnostic visible, and NOT re-execute the task.
+        """
+        from unittest.mock import patch
+        from diamond.controller_dispatcher import PersistedControllerDispatcher
+        spec = TaskSpec("d" * 32, "resume terminal cleanup failed test", Role.QA, Provider.CLAUDE)
+        attempt_id = "e" * 32
+        adapter = _make_adapter(ExecutionOutcome.SUCCEEDED)
+        launch, dispatcher, bootstrap = self._setup_pipeline(spec, attempt_id, adapter)
+        try:
+            # 1. First dispatch: run with simulated revocation failure
+            with patch.object(OrchestrationLifecycle, "revoke_attempt", side_effect=RuntimeError("ledger cleanup failure diagnostic")):
+                first_result = dispatcher.dispatch(spec)
+
+            # Assert first dispatch outcome is FAILED due to cleanup failure
+            self.assertEqual(first_result.status, TaskStatus.FAILED)
+            self.assertEqual(first_result.metadata.get("execution_status"), "SUCCEEDED")
+            self.assertTrue(first_result.metadata.get("cleanup_failed"))
+
+            # Verify underlying attempt in the store is AttemptStatus.SUCCEEDED
+            completed_attempt = self.store.get_attempt(attempt_id)
+            self.assertEqual(completed_attempt.status, AttemptStatus.SUCCEEDED)
+
+            # Verify revocation_result evidence exists in store and indicates cleanup_failed
+            rev_records = [e for e in self.store.evidence(spec.task_id) if e.kind == "revocation_result"]
+            self.assertEqual(len(rev_records), 1)
+            rev_payload = json.loads(rev_records[0].payload_json)
+            self.assertEqual(rev_payload["outcome"], "cleanup_failed")
+            self.assertIn("ledger cleanup failure diagnostic", rev_payload.get("reasoning", ""))
+
+            # Record execute calls so far
+            initial_execute_calls = adapter.execute_calls
+            self.assertEqual(initial_execute_calls, 1)
+
+            # 2. Dispatch the same task again with resume_completed=True
+            resumed_result = dispatcher.dispatch(spec)
+
+            # Assert the returned TaskStatus is FAILED
+            self.assertEqual(resumed_result.status, TaskStatus.FAILED)
+            self.assertNotEqual(resumed_result.status, TaskStatus.SUCCEEDED)
+
+            # Assert metadata.execution_status == "SUCCEEDED"
+            self.assertEqual(resumed_result.metadata.get("execution_status"), "SUCCEEDED")
+
+            # Assert metadata.cleanup_failed is True
+            self.assertTrue(resumed_result.metadata.get("cleanup_failed"))
+            self.assertEqual(resumed_result.metadata.get("revocation_result"), "cleanup_failed")
+            self.assertTrue(resumed_result.metadata.get("resumed_from_ledger"))
+
+            # Assert the task is not executed again
+            self.assertEqual(adapter.execute_calls, initial_execute_calls)
+
+            # Assert the cleanup diagnostic remains visible
+            self.assertIn("ledger cleanup failure diagnostic", str(resumed_result.metadata.get("revocation_error")))
+            self.assertIsNotNone(resumed_result.error)
+            self.assertIn("cleanup_failed", resumed_result.error)
+            self.assertIn("ledger cleanup failure diagnostic", resumed_result.error)
+
+            # 3. Verify that a fresh dispatcher instance with resume_completed=True also returns FAILED
+            fresh_dispatcher = PersistedControllerDispatcher({spec.task_id: launch}, resume_completed=True)
+            fresh_resumed = fresh_dispatcher.dispatch(spec)
+            self.assertEqual(fresh_resumed.status, TaskStatus.FAILED)
+            self.assertEqual(fresh_resumed.metadata.get("execution_status"), "SUCCEEDED")
+            self.assertTrue(fresh_resumed.metadata.get("cleanup_failed"))
+            self.assertEqual(adapter.execute_calls, initial_execute_calls)
+        finally:
+            bootstrap.stop()

@@ -233,7 +233,7 @@ def output_evidence(attempt: ExecutionAttempt, invocation: Invocation,
     stderr = safe_excerpt(execution.stderr, secrets=secrets)
     payload = {
         "schema_version": 1,
-        "argv": [safe_excerpt(argument, 4096, secrets) for argument in invocation.argv],
+        "argv": evidence_argv(invocation, secrets),
         "cwd": attempt.workspace_root,
         "provider": invocation.provider.value,
         "requested_model": attempt.requested_model,
@@ -277,3 +277,11 @@ def output_evidence(attempt: ExecutionAttempt, invocation: Invocation,
     payload_json = canonical_json(payload)
     return EvidenceRecord(uuid.uuid4().hex, attempt.attempt_id, "provider_result",
                           created_at, payload_json, digest_text(payload_json))
+
+
+def evidence_argv(invocation: Invocation, secrets: tuple[str, ...] = ()) -> list[str]:
+    """Keep command shape while replacing the full private prompt with its digest."""
+    prompt = invocation.prompt_text
+    digest = invocation.prompt_digest
+    return [f"<REDACTED> prompt_sha256={digest}" if prompt is not None and arg == prompt
+            else safe_excerpt(arg, 4096, secrets) for arg in invocation.argv]

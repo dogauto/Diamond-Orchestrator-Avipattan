@@ -209,6 +209,8 @@ def apply_response(spec: WorkflowSpec, manifest_json: str, response: object) -> 
         return publication.apply(spec, manifest_json, response)
 
 
+
+
 def _apply_response(spec: WorkflowSpec, manifest_json: str, response: object,
                     publication: Publication) -> tuple[str, tuple[ArtifactRef, ...]]:
     root = verify_workspace(spec, manifest_json)

@@ -15,6 +15,7 @@ from unittest.mock import patch, MagicMock
 from diamond.cli import main
 from diamond.domain import Provider, Role, TaskSpec
 from diamond.evidence import AttemptStatus
+from diamond.policy_ipc import AttemptRevocationResult
 from diamond.orchestration import (OrchestrationRuntime, resolve_gateway_runtime_config,
                                     verify_invariants, verify_policy)
 from diamond.owner import project_owner
@@ -77,6 +78,7 @@ class OrchestrationCliTests(ProjectCase):
             registry,
             provider_gateway=self.gateway,
             lifecycle=self.lifecycle,
+            _allow_synthetic_test=True,
         )
 
     def prepare(self, spec: TaskSpec, attempt_id: str) -> str:
@@ -131,6 +133,7 @@ class OrchestrationCliTests(ProjectCase):
                 mock_instance = MagicMock()
                 mock_instance.ipc_socket_path = Path("/tmp/test-ipc.sock")
                 mock_instance.ipc_capability = "test-cap"
+                mock_instance.revoke.return_value = AttemptRevocationResult.REVOKED
                 MockIPC.return_value = mock_instance
                 with redirect_stdout(output):
                     code = main(

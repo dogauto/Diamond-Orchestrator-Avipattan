@@ -27,6 +27,21 @@ class ExecutionStatus(str, Enum):
 
 
 @dataclass(frozen=True)
+class StreamTiming:
+    """Bounded monotonic timings; never contains provider output."""
+
+    elapsed_ms: int
+    first_stdout_ms: int | None = None
+    first_stderr_ms: int | None = None
+    last_activity_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        for value in (self.elapsed_ms, self.first_stdout_ms, self.first_stderr_ms, self.last_activity_ms):
+            if value is not None:
+                bounded_int(value, "stream timing milliseconds", 0, 86_400_000)
+
+
+@dataclass(frozen=True)
 class ExecutionResult:
     status: ExecutionStatus
     returncode: int | None
@@ -38,6 +53,7 @@ class ExecutionResult:
     stdout_sha256: str | None = None
     stderr_sha256: str | None = None
     cleanup_complete: bool = True
+    stream_timing: StreamTiming | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, ExecutionStatus):
@@ -51,6 +67,8 @@ class ExecutionResult:
                 bounded_int(value, "captured bytes", 0, 16_777_216)
         if type(self.cleanup_complete) is not bool:
             raise ValidationError("cleanup_complete must be boolean")
+        if self.stream_timing is not None and not isinstance(self.stream_timing, StreamTiming):
+            raise ValidationError("stream timing must be StreamTiming or None")
 
 
 class CancelledExecution(asyncio.CancelledError):
@@ -146,16 +164,32 @@ def _close_pipes(process: asyncio.subprocess.Process) -> None:
             pipe.close()
 
 
+class _ProgressReader:
+    def __init__(self, stream: asyncio.StreamReader, mark: Callable[[], None]) -> None:
+        self.stream = stream
+        self.mark = mark
+
+    async def read(self, size: int) -> bytes:
+        chunk = await self.stream.read(size)
+        if chunk:
+            self.mark()
+        return chunk
+
+
 async def run(invocation: Invocation, cwd: Path, timeout_seconds: float = 900,
                output_limit: int = 1_048_576,
                environment: dict[str, str] | None = None, *,
                on_started: Callable[[int, ProcessIdentity | None], None] | None = None,
-               enforce_paths: bool = False, owned_paths: tuple[str, ...] = ()) -> ExecutionResult:
+               enforce_paths: bool = False, owned_paths: tuple[str, ...] = (),
+               network_access: str = "full", restrict_workspace_reads: bool = False,
+               allow_provider_state_writes: bool = True) -> ExecutionResult:
     """Run one explicitly constructed invocation with bounded resources."""
     cwd = validate_working_directory(cwd)
     if type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 86_400:
         raise ValidationError("execution timeout must be finite and within 0..86400 seconds")
     bounded_int(output_limit, "execution output_limit", 1, 16_777_216)
+    if network_access not in {"denied", "loopback", "full"}:
+        raise ValidationError("execution network access is invalid")
     env = os.environ.copy()
     if environment:
         env.update(environment)
@@ -164,9 +198,14 @@ async def run(invocation: Invocation, cwd: Path, timeout_seconds: float = 900,
     if enforce_paths or invocation.permission_mode.value == "plan" and invocation.provider.value == "omnirush":
         try:
             command, sandbox_runtime = prepare_read_only(cwd, invocation.argv, env, invocation.provider.value,
-                                                        owned_paths if enforce_paths else ())
+                                                        owned_paths if enforce_paths else (),
+                                                        network_access=network_access,
+                                                        restrict_workspace_reads=restrict_workspace_reads,
+                                                        allow_provider_state_writes=allow_provider_state_writes)
         except ValidationError as exc:
             return ExecutionResult(ExecutionStatus.START_FAILED, None, "", "", str(exc))
+    clock = asyncio.get_running_loop().time
+    launched_at = clock()
     try:
         process = await asyncio.create_subprocess_exec(
             *command, cwd=str(cwd), env=env, stdin=asyncio.subprocess.DEVNULL,
@@ -183,8 +222,20 @@ async def run(invocation: Invocation, cwd: Path, timeout_seconds: float = 900,
     usage = [0]
     output_lock = asyncio.Lock()
     buffers = [bytearray(), bytearray()]
-    readers = [asyncio.create_task(_read_stream(process.stdout, output_limit, usage, output_lock, buffers[0])),
-               asyncio.create_task(_read_stream(process.stderr, output_limit, usage, output_lock, buffers[1]))]
+    first_output: list[int | None] = [None, None]
+    last_activity: int | None = None
+
+    def mark_output(index: int) -> None:
+        nonlocal last_activity
+        elapsed = max(0, round((clock() - launched_at) * 1000))
+        if first_output[index] is None:
+            first_output[index] = elapsed
+        last_activity = elapsed
+
+    readers = [asyncio.create_task(_read_stream(_ProgressReader(process.stdout, lambda: mark_output(0)),
+                                                 output_limit, usage, output_lock, buffers[0])),
+               asyncio.create_task(_read_stream(_ProgressReader(process.stderr, lambda: mark_output(1)),
+                                                 output_limit, usage, output_lock, buffers[1]))]
     outcome: ExecutionStatus | None = None
     detail = ""
     pending = set(readers)
@@ -237,7 +288,9 @@ async def run(invocation: Invocation, cwd: Path, timeout_seconds: float = 900,
         status = outcome or (ExecutionStatus.SUCCEEDED if process.returncode == 0 else ExecutionStatus.NONZERO)
         result = ExecutionResult(status, process.returncode, stdout.decode("utf-8", "replace"),
                                  stderr.decode("utf-8", "replace"), detail, len(stdout), len(stderr),
-                                 hashlib.sha256(stdout).hexdigest(), hashlib.sha256(stderr).hexdigest(), not cleanup_failed)
+                                 hashlib.sha256(stdout).hexdigest(), hashlib.sha256(stderr).hexdigest(), not cleanup_failed,
+                                 StreamTiming(max(0, round((clock() - launched_at) * 1000)),
+                                              first_output[0], first_output[1], last_activity))
         if cancelled:
             raise CancelledExecution(result)
         return result

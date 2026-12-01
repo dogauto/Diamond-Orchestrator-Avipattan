@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .adapters import Invocation
-from .domain import TaskStatus
+from .domain import Provider, TaskStatus
 from .evidence import (AttemptStatus, EvidenceRecord, ExecutionAttempt, digest_text,
-                       environment_secrets, output_evidence, safe_excerpt)
-from .errors import ConflictError, ExecutionGuardError, NotFoundError, ValidationError
+                       environment_secrets, evidence_argv, output_evidence, safe_excerpt)
+from .errors import ConflictError, ExecutionGuardError, NotFoundError, StorageError, ValidationError
 from .packets import ArtifactRef, PacketContext, TaskPacket
 from .processes import ProcessIdentity
 from .results import NormalizedResult, ParseStatus, parse_result
@@ -217,6 +219,26 @@ def _gateway_result(normalized: NormalizedExecutionResult, output_limit: int) ->
     return result, execution
 
 
+def _provider_environment_summary(environment: dict[str, str] | None) -> dict[str, object]:
+    """Record routing state without retaining endpoint text or credentials."""
+    values = dict(os.environ)
+    if environment:
+        values.update(environment)
+    model = values.get("ANTHROPIC_MODEL")
+    base_url = values.get("ANTHROPIC_BASE_URL")
+    try:
+        hostname = urlsplit(base_url).hostname if base_url else None
+    except ValueError:
+        hostname = None
+    return {
+        "anthropic_base_url_present": bool(base_url),
+        "anthropic_base_url_sha256": digest_text(base_url) if base_url else None,
+        "gateway_loopback": hostname in {"localhost", "127.0.0.1", "::1"} if hostname else None,
+        "anthropic_model_routing": ("unset" if not model else "auto" if model.lower() == "auto"
+                                    else "claude_family" if model.lower().startswith("claude-") else "configured"),
+    }
+
+
 def _gateway_evidence(attempt: ExecutionAttempt, normalized: NormalizedExecutionResult,
                       execution: ExecutionResult, created_at: str, binding_digest: str,
                       artifact_refs: tuple[ArtifactRef, ...], artifact_error: str | None,
@@ -295,13 +317,22 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
                         registry: SkillRegistry, context: PacketContext,
                         available_capabilities: tuple[str, ...] = (),
                         timeout_seconds: float = 900,
-                         output_limit: int = 1_048_576,
-                         environment: dict[str, str] | None = None,
-                         output_artifacts: tuple[ArtifactRef, ...] = (), max_workers: int = 2,
-                         provider_gateway: ProviderExecutionGateway | None = None,
-                         lifecycle: OrchestrationLifecycle | None = None,
-                         dependencies_satisfied: bool = False) -> tuple[ExecutionAttempt, NormalizedResult,
-                                                                                   ExecutionResult, EvidenceRecord]:
+                        output_limit: int = 1_048_576,
+                        environment: dict[str, str] | None = None,
+                        output_artifacts: tuple[ArtifactRef, ...] = (), max_workers: int = 2,
+                        provider_gateway: ProviderExecutionGateway | None = None,
+                        lifecycle: OrchestrationLifecycle | None = None,
+                        dependencies_satisfied: bool = False,
+                        agent_id: str | None = None,
+                        session_id: str | None = None,
+                        agent_config_dir: Path | None = None,
+                        ipc_socket_path: Path | None = None,
+                        ipc_capability: str | None = None,
+                        continuation_session_id: str | None = None,
+                        network_access: str = "full",
+                        restrict_workspace_reads: bool = False,
+                        allow_provider_state_writes: bool = True) -> tuple[ExecutionAttempt, NormalizedResult,
+                                                                                  ExecutionResult, EvidenceRecord]:
     """Run one explicit invocation with launch intent and completion evidence in the ledger."""
     if not isinstance(store, EventStore) or not isinstance(packet, TaskPacket) or not isinstance(attempt, ExecutionAttempt):
         raise ValidationError("run_persisted requires a store, packet, and validated attempt")
@@ -366,6 +397,8 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
                                            dependencies_satisfied=dependencies_satisfied)
     if intent.status is not AttemptStatus.INTENDED:
         raise ConflictError("execution attempt already advanced; refusing blind relaunch")
+    if session_id is not None and hasattr(store, "register_attempt_session_binding"):
+        store.register_attempt_session_binding(intent.attempt_id, session_id, f"{command_prefix}:session-bind")
     if generic:
         assert provider_gateway is not None
         assert accepted is not None and metadata is not None
@@ -381,10 +414,15 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
         })
     else:
         assert invocation is not None
-        launch_payload = canonical_json({"argv": [safe_excerpt(arg, 4096, secrets) for arg in invocation.argv],
+        launch_payload = canonical_json({"argv": evidence_argv(invocation, secrets),
             "argv_digest": digest_text(canonical_json(list(invocation.argv))), "cwd": str(cwd.resolve()),
             "packet_digest": packet.packet_digest(), "host_write_enforced": True,
-            "provider_tools": list(packet.provider_tools) if packet.provider_tools is not None else None})
+            "provider_tools": list(packet.provider_tools) if packet.provider_tools is not None else None,
+            "attempt_id": intent.attempt_id, "provider": invocation.provider.value,
+            "requested_model": invocation.requested_model,
+            "permission_mode": invocation.permission_mode.value,
+            "provider_environment": _provider_environment_summary(environment),
+            "gateway_request_id": None})
     store.record_evidence(EvidenceRecord(uuid4().hex, intent.attempt_id, "launch_intent", utc_now(),
                                          launch_payload, digest_text(launch_payload)), f"{command_prefix}:launch")
     packet.verify(registry, available_capabilities)
@@ -433,6 +471,7 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
                     frozenset({ExecutionMode.ONE_SHOT}),
                 ),
                 ExecutionMode.ONE_SHOT, max(1, min(int(timeout_seconds), packet.timeout_seconds)),
+                continuation_session_id=continuation_session_id,
                 # Packets created before the provider-gateway policy field was
                 # introduced remain runnable as explicitly bounded writable
                 # executions.  New read-only work, including UAT-001, must
@@ -441,6 +480,11 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
                 execution_policy=ExecutionPolicy.from_packet(
                     packet.execution_policy or "writable", packet.workspace_root, packet.owned_paths
                 ),
+                agent_id=agent_id,
+                session_id=session_id,
+                agent_config_dir=agent_config_dir,
+                ipc_socket_path=ipc_socket_path,
+                ipc_capability=ipc_capability,
             )
             normalized = await asyncio.to_thread(provider_gateway.execute, packet.stable_provider_id, request)
             result, execution = _gateway_result(normalized, output_limit)
@@ -449,7 +493,10 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
             execution = await run(invocation, cwd, min(timeout_seconds, packet.timeout_seconds), output_limit, environment,
                                   on_started=lambda pid, identity: (_processes.__setitem__(started.attempt_id, _processes) or process_started(pid, identity)),
                                   enforce_paths=True,
-                                  owned_paths=packet.owned_paths if invocation.permission_mode.value != "plan" else ())
+                                  owned_paths=packet.owned_paths if invocation.permission_mode.value != "plan" else (),
+                                  network_access=network_access,
+                                  restrict_workspace_reads=restrict_workspace_reads,
+                                  allow_provider_state_writes=allow_provider_state_writes)
             if execution.status is ExecutionStatus.CANCELLED:
                 cancelled = True
             try:
@@ -592,6 +639,48 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
         evidence = output_evidence(completed, invocation, execution, result, utc_now(), output_artifacts, secrets, artifact_error)
     try:
         completed = store.complete_attempt(completed, started.revision, evidence, f"{command_prefix}:complete")
+        if not generic and execution.stream_timing is not None:
+            diagnostics_payload = canonical_json({
+                "attempt_id": completed.attempt_id,
+                "stream_timing": vars(execution.stream_timing),
+                "execution_status": execution.status.value,
+                "parse_status": result.status.value,
+                "valid_response_at": utc_now() if result.status is ParseStatus.VALID else None,
+                "gateway_request_id": None,
+            })
+            store.record_evidence(EvidenceRecord(uuid4().hex, completed.attempt_id,
+                "direct_provider_diagnostics", utc_now(), diagnostics_payload,
+                digest_text(diagnostics_payload)), f"{command_prefix}:diagnostics")
+        if (completed.status is AttemptStatus.SUCCEEDED
+                and session_id is not None
+                and completed.provider_session_id is not None):
+            if not store._database_present():
+                raise ExecutionGuardError("cannot persist session: database is unavailable")
+            if completed.provider is Provider.FREELLMAPI or packet.provider is Provider.FREELLMAPI:
+                from .claude_session import validate_provider_session_id
+                validate_provider_session_id(completed.provider_session_id)
+            else:
+                text(completed.provider_session_id, "provider session id", 4096)
+            try:
+                updated_session = store.update_session_provider_session_id(
+                    session_id, completed.provider_session_id, f"{command_prefix}:session-provider"
+                )
+                if updated_session.provider_session_id != completed.provider_session_id:
+                    raise StorageError("store failed to confirm provider session update")
+            except Exception as exc:
+                quarantine_error = None
+                try:
+                    if hasattr(store, "update_session_status"):
+                        from .agent_runtime import AgentSessionStatus
+                        store.update_session_status(session_id, AgentSessionStatus.FAILED, f"{command_prefix}:session-fail")
+                except Exception as q_exc:
+                    quarantine_error = q_exc
+                if quarantine_error is not None:
+                    raise ExecutionGuardError(
+                        f"failed to persist confirmed provider session id: {exc}; "
+                        f"additionally failed to quarantine session: {quarantine_error}"
+                    ) from exc
+                raise ExecutionGuardError(f"failed to persist confirmed provider session id: {exc}") from exc
     except ConflictError:
         store.record_evidence(replace(evidence, kind="late_result"), f"{command_prefix}:late")
         raise
@@ -633,11 +722,12 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
         revocation_result = AttemptRevocationResult.UNKNOWN_ATTEMPT
         revocation_reason = f"Attempt {completed.status.value} - no lifecycle available"
 
+    outcome_str = revocation_result.value if isinstance(revocation_result, AttemptRevocationResult) else str(getattr(revocation_result, "value", revocation_result))
     revocation_payload = canonical_json({
         "attempt_id": completed.attempt_id,
         "task_id": completed.task_id,
-        "outcome": revocation_result.value,
-        "reasoning": revocation_reason,
+        "outcome": outcome_str,
+        "reasoning": str(revocation_reason),
         "timestamp": utc_now(),
     })
     revocation_evidence = EvidenceRecord(
@@ -648,6 +738,9 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
         payload_json=revocation_payload,
         digest_sha256=digest_text(revocation_payload),
     )
-    store.record_evidence(revocation_evidence, f"{command_prefix}:revoke")
+    try:
+        store.record_evidence(revocation_evidence, f"{command_prefix}:revoke")
+    except Exception:
+        pass
 
     return completed, result, execution, evidence

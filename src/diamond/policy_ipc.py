@@ -18,7 +18,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
-from .errors import StorageError, ValidationError
+from .agent_runtime import digest
+from .errors import ConflictError, StorageError, ValidationError
 from .paths_utils import safe_prepare_socket
 from .validation import canonical_json, utc_now
 
@@ -151,7 +152,8 @@ hash_capability = hash_capability_full
 
 def validate_ipc_request(request: PolicyIPCRequest, expected_capability_hash_full: str,
                          registered_agent_id: str, registered_task_id: str,
-                         registered_attempt_id: Optional[str]) -> Optional[str]:
+                         registered_attempt_id: Optional[str],
+                         registered_session_id: Optional[str] = None) -> Optional[str]:
     """Validate IPC request. Returns error message if invalid, None if valid."""
     if request.version != IPC_PROTOCOL_VERSION:
         return f"unsupported protocol version: {request.version}"
@@ -162,6 +164,8 @@ def validate_ipc_request(request: PolicyIPCRequest, expected_capability_hash_ful
 
     if request.agent_id != registered_agent_id:
         return f"agent_id mismatch: expected {registered_agent_id}, got {request.agent_id}"
+    if registered_session_id is not None and request.session_id != registered_session_id:
+        return f"session_id mismatch: expected {registered_session_id}, got {request.session_id}"
     if request.task_id != registered_task_id:
         return f"task_id mismatch: expected {registered_task_id}, got {request.task_id}"
     if request.attempt_id != registered_attempt_id:
@@ -204,17 +208,22 @@ class PolicyIPCServer:
 
     def __init__(self, socket_path: Path, capability: str,
                  agent_id: str, task_id: str, attempt_id: Optional[str],
-                 store, command_prefix: str):
+                 store, command_prefix: str,
+                 session_id: Optional[str] = None):
         self.socket_path = socket_path
         self.capability = capability
         self.capability_hash_full = hash_capability_full(capability)
         self.agent_id = agent_id
+        self.session_id = session_id
         self.task_id = task_id
         self.attempt_id = attempt_id
         self.store = store
         self.command_prefix = command_prefix
         self._server: Optional[asyncio.Server] = None
-        self._seen_idempotency_keys: set[str] = set()
+        # Map idempotency_key -> (tool_input_hash, tool_name, decision)
+        # Replayed requests must match the original payload to inherit the
+        # cached authorization; mismatched payloads fail closed.
+        self._seen_idempotency_records: dict[str, tuple[Optional[str], str, str]] = {}
         self._running = False
         # Revocation state. Set before resource teardown so request handlers
         # observe it on every request, not only at connection setup.
@@ -337,7 +346,8 @@ class PolicyIPCServer:
 
             error = validate_ipc_request(
                 request, self.capability_hash_full,
-                self.agent_id, self.task_id, self.attempt_id
+                self.agent_id, self.task_id, self.attempt_id,
+                self.session_id,
             )
 
             if error:
@@ -351,7 +361,20 @@ class PolicyIPCServer:
                 await writer.drain()
                 return
 
-            if request.idempotency_key in self._seen_idempotency_keys and request.decision != "ask":
+            if request.idempotency_key in self._seen_idempotency_records and request.decision != "ask":
+                # Validate replayed requests match original payload before
+                # reusing cached authorization; mismatched payloads fail closed.
+                cached_hash, cached_tool, cached_decision = self._seen_idempotency_records[request.idempotency_key]
+                if request.tool_input_hash != cached_hash or request.tool_name != cached_tool:
+                    response = PolicyIPCResponse(
+                        version=IPC_PROTOCOL_VERSION,
+                        request_id=request.request_id,
+                        success=False,
+                        error="idempotency key reused with mismatched payload"
+                    )
+                    writer.write(response.to_json().encode() + b"\n")
+                    await writer.drain()
+                    return
                 # ASK decisions are never short-circuited: a request that was
                 # previously blocked for approval must be re-evaluated after the
                 # human resolves it, otherwise the agent can never proceed.
@@ -368,7 +391,11 @@ class PolicyIPCServer:
 
             try:
                 event_id, revision = self._record_policy_decision(request)
-                self._seen_idempotency_keys.add(request.idempotency_key)
+                self._seen_idempotency_records[request.idempotency_key] = (
+                    request.tool_input_hash,
+                    request.tool_name,
+                    request.decision,
+                )
 
                 response = PolicyIPCResponse(
                     version=IPC_PROTOCOL_VERSION,
@@ -422,106 +449,67 @@ class PolicyIPCServer:
         from uuid import uuid4
         from .runtime_store import AgentRuntimeStoreMixin
 
-        event_id = uuid4().hex
-
-        # For ASK decisions, verify an APPROVED approval exists matching the exact operation
-        if request.decision == "ask":
-            approval_id = None
-            if request.tool_input_hash is not None:
-                # Look up APPROVED (not yet consumed) approval by exact operation identity.
-                # Must be APPROVED and NOT yet CONSUMED; concurrent consumption is safe
-                # because we check rowcount after UPDATE.
-                with self.store._connection(write=True) as conn:
-                    row = conn.execute(
-                        """SELECT approval_id FROM agent_approval_state
-                           WHERE agent_id=? AND task_id=? AND attempt_id IS ? AND tool_name=?
-                             AND tool_input_hash=? AND approval_status='APPROVED'
-                             AND (expires_at IS NULL OR expires_at > datetime('now'))""",
-                        (request.agent_id, request.task_id, request.attempt_id,
-                         request.tool_name, request.tool_input_hash),
-                    ).fetchone()
-                    if row is None:
-                        # No valid approval - create PENDING request and fail closed.
-                        try:
-                            self.store.create_approval_request(
-                                agent_id=request.agent_id,
-                                task_id=request.task_id,
-                                attempt_id=request.attempt_id,
-                                execution_id=None,
-                                tool_name=request.tool_name,
-                                tool_input={},  # hash already bound; input not needed here
-                                requested_permissions=["tool_execution"],
-                                policy_reason=request.reasoning,
-                                command_id=self.command_prefix + ":approval:" + request.tool_use_id,
-                                expires_after_seconds=1800,
-                                tool_input_hash=request.tool_input_hash,
-                            )
-                        except ConflictError:
-                            pass  # Idempotent: request already pending
-                        raise ValidationError(f"No valid approval for ASK decision on {request.tool_name}")
-                        # Only one execution per approved operation.
-                        cursor = conn.execute(
-                            "UPDATE agent_approval_state SET approval_status='CONSUMED' WHERE approval_id=? AND approval_status='APPROVED'",
-                            (row["approval_id"],),
-                        )
-                        if cursor.rowcount != 1:
-                            raise ValidationError(f"Approval {row['approval_id']} was consumed concurrently")
-                        approval_id = row["approval_id"]
-
-            payload = {
-                "decision_id": request.request_id,
-                "agent_id": request.agent_id,
-                "session_id": request.session_id,
-                "task_id": request.task_id,
-                "attempt_id": request.attempt_id,
-                "tool_use_id": request.tool_use_id,
-                "tool_name": request.tool_name,
-                "decision": "allow",  # ASK + approval = ALLOW
-                "risk_category": request.risk_category,
-                "risk_severity": request.risk_severity,
-                "reasoning": f"{request.reasoning} (approved via {approval_id})",
-                "timestamp": request.timestamp,
-                "idempotency_key": request.idempotency_key,
-                "approval_id": approval_id,
-            }
-            event_type = "ALLOW"
-        else:
-            payload = {
-                "decision_id": request.request_id,
-                "agent_id": request.agent_id,
-                "session_id": request.session_id,
-                "task_id": request.task_id,
-                "attempt_id": request.attempt_id,
-                "tool_use_id": request.tool_use_id,
-                "tool_name": request.tool_name,
-                "decision": request.decision,
-                "risk_category": request.risk_category,
-                "risk_severity": request.risk_severity,
-                "reasoning": request.reasoning,
-                "timestamp": request.timestamp,
-                "idempotency_key": request.idempotency_key,
-            }
-            event_type = request.decision.upper()
-
+        needs_approval = request.decision == "ask"
+        if needs_approval:
+            digest(request.tool_input_hash, "ASK tool input hash")
+        attempt_revision = self._resolve_attempt_revision()
+        payload = {
+            "decision_id": request.request_id,
+            "agent_id": request.agent_id,
+            "session_id": request.session_id,
+            "task_id": request.task_id,
+            "attempt_id": request.attempt_id,
+            "tool_use_id": request.tool_use_id,
+            "tool_name": request.tool_name,
+            "decision": request.decision,
+            "risk_category": request.risk_category,
+            "risk_severity": request.risk_severity,
+            "reasoning": request.reasoning,
+            "timestamp": request.timestamp,
+            "idempotency_key": request.idempotency_key,
+        }
         if request.tool_input_hash is not None:
             payload["tool_input_hash"] = request.tool_input_hash
 
-        command_id = self.command_prefix + ":policy:" + request.tool_use_id
-
-        attempt_revision = self._resolve_attempt_revision()
-
         with self.store._connection(write=True) as connection:
-            AgentRuntimeStoreMixin._runtime_event(
-                connection,
-                entity_type="policy_decision",
-                entity_id=request.agent_id,
-                revision=attempt_revision,
-                event_type=event_type,
-                command=command_id,
-                payload=payload
-            )
+            if needs_approval:
+                # Match and consume once, in the same transaction as the ALLOW event.
+                row = connection.execute(
+                    """UPDATE agent_approval_state SET approval_status='CONSUMED'
+                       WHERE agent_id=? AND task_id=? AND attempt_id IS ? AND tool_name=?
+                         AND tool_input_hash=? AND approval_status='APPROVED'
+                         AND (expires_at IS NULL OR expires_at > ?)
+                       RETURNING approval_id""",
+                    (request.agent_id, request.task_id, request.attempt_id,
+                     request.tool_name, request.tool_input_hash, utc_now()),
+                ).fetchone()
+                if row is not None:
+                    payload["approval_id"] = row["approval_id"]
+                    payload["decision"] = "allow"
+                    payload["reasoning"] = f"{request.reasoning} (approved via {row['approval_id']})"
 
-        return event_id, attempt_revision
+            if payload["decision"] != "ask":
+                AgentRuntimeStoreMixin._runtime_event(
+                    connection, entity_type="policy_decision", entity_id=request.agent_id,
+                    revision=attempt_revision, event_type=payload["decision"].upper(),
+                    command=self.command_prefix + ":policy:" + request.tool_use_id,
+                    payload=payload,
+                )
+                return uuid4().hex, attempt_revision
+
+        # The approval store opens its own write transaction.
+        try:
+            self.store.create_approval_request(
+                agent_id=request.agent_id, task_id=request.task_id, attempt_id=request.attempt_id,
+                execution_id=None, tool_name=request.tool_name, tool_input={},
+                requested_permissions=["tool_execution"], policy_reason=request.reasoning,
+                command_id=self.command_prefix + ":approval:" + request.tool_use_id,
+                expires_after_seconds=1800, tool_input_hash=request.tool_input_hash,
+            )
+        except ConflictError:
+            # A resolved operation must retain its existing approval state.
+            pass
+        raise ValidationError(f"No valid approval for ASK decision on {request.tool_name}")
 
     def _resolve_attempt_revision(self) -> int:
         """Resolve the current authoritative revision for the bound attempt."""
@@ -621,7 +609,8 @@ class PolicyIPCServerContext:
     """
 
     def __init__(self, socket_path: Path, store, agent_id: str, task_id: str,
-                 attempt_id: Optional[str], command_prefix: str):
+                 attempt_id: Optional[str], command_prefix: str,
+                 session_id: Optional[str] = None):
         if not isinstance(socket_path, Path):
             raise ValidationError("socket_path must be a pathlib.Path")
         if len(str(socket_path)) > 108:
@@ -629,6 +618,7 @@ class PolicyIPCServerContext:
         self.socket_path = socket_path
         self.store = store
         self.agent_id = agent_id
+        self.session_id = session_id
         self.task_id = task_id
         self.attempt_id = attempt_id
         self.command_prefix = command_prefix
@@ -653,12 +643,14 @@ class PolicyIPCServerContext:
             socket_path=self.socket_path,
             capability=self.capability,
             agent_id=self.agent_id,
+            session_id=self.session_id,
             task_id=self.task_id,
             attempt_id=self.attempt_id,
             store=self.store,
             command_prefix=self.command_prefix,
         )
         self._loop = asyncio.new_event_loop()
+        self.server._loop = self._loop
         self._thread = threading.Thread(
             target=self._run_server_loop, daemon=True
         )

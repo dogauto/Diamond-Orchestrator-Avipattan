@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -328,7 +329,11 @@ def _is_workspace_escape(paths: list[str], workspace_root: str) -> tuple[bool, s
     workspace = Path(workspace_root).resolve()
     for path in paths:
         try:
-            p = Path(path).resolve()
+            raw_p = Path(path)
+            # Anchor relative paths to the explicit workspace root rather than
+            # resolving them against the process CWD, so path checks are
+            # independent of where the policy hook happens to be invoked from.
+            p = (workspace / raw_p).resolve() if not raw_p.is_absolute() else raw_p.resolve()
             if not p.is_relative_to(workspace):
                 return True, f"path {path} escapes workspace {workspace_root}"
         except (ValueError, OSError):
@@ -343,12 +348,29 @@ def _extract_paths_from_tool_input(tool_name: str, tool_input: dict[str, Any]) -
         if p:
             paths.append(p)
     elif tool_name == "Bash":
-        # Crude extraction — real implementation should parse shell
+        # Extract path-like arguments. Use shlex so quoted and escaped shell
+        # tokens are parsed consistently; fall back to whitespace splitting if
+        # shlex rejects the command (unbalanced quotes, etc.).
         cmd = tool_input.get("command", "")
-        # Look for path-like arguments
-        for part in cmd.split():
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = cmd.split()
+        for part in tokens:
+            # Check if the token itself is an absolute/relative path
             if part.startswith("/") or part.startswith("./") or part.startswith("../"):
                 paths.append(part)
+            # Also extract paths embedded within shell-quoted tokens
+            # e.g. 'python3 -c "open(\'/var/tmp/target.txt\').write(\'x\')\"'
+            # or 'echo "hello /usr/local/bin/world"'
+            import re
+            # Find all /-prefixed substrings inside the token, even when inside quotes
+            for m in re.finditer(r'/[^\s"\\]+', part):
+                extracted = m.group(0)
+                # Strip surrounding quotes if present
+                cleaned = extracted.strip('\'"')
+                if cleaned.startswith("/") and len(cleaned) > 1:
+                    paths.append(cleaned)
     elif tool_name in ("Glob", "Grep"):
         p = tool_input.get("path") or tool_input.get("include")
         if p:
@@ -498,6 +520,19 @@ class DeterministicPolicyEngine:
                         reasoning=f"Write to path not in owned_paths: {path}",
                         matched_rule="unauthorized_write",
                     )
+            if (
+                context.execution_policy_mode == "writable"
+                and paths
+                and all(self._path_in_owned(p, context.owned_paths, context.workspace_root) for p in paths)
+                and context.authorization_evidence
+            ):
+                return DeterministicResult(
+                    decision=PolicyDecision.ALLOW,
+                    risk_category=RiskCategory.UNKNOWN,
+                    risk_severity=RiskSeverity.NONE,
+                    reasoning="Authorized write to owned path",
+                    matched_rule="authorized_owned_write",
+                )
 
         # 5. Delegation/escalation via Task tool
         if tool_name == "Task":

@@ -102,6 +102,101 @@ required_capabilities = []
         self.assertEqual(tests["tests"][0]["returncode"], 0)
         self.assertEqual(tests["candidate_digest"], digest_text(result.manifest_json))
 
+    def test_per_attempt_deadline_is_forwarded_and_timeout_cannot_publish(self) -> None:
+        snapshot = self.workflows.create(replace(self.spec, timeout_seconds=5), "deadline-create")
+        provider = self.provider(("def value(): return 99\n", ""))
+        from diamond.supervisor import ExecutionResult, ExecutionStatus
+
+        # run_step consumes run_persisted's completed attempt state before considering content.
+        from diamond.evidence import AttemptStatus
+        from diamond.results import NormalizedResult, ParseStatus
+        from dataclasses import replace as dc_replace
+        async def persisted_timeout(store, packet, attempt, invocation, cwd, owner, prefix, registry, context, **kwargs):
+            self.assertGreaterEqual(kwargs["timeout_seconds"], 1)
+            self.assertLessEqual(kwargs["timeout_seconds"], 3)
+            completed = dc_replace(attempt, status=AttemptStatus.FAILED, completed_at="2026-01-01T00:00:00Z",
+                                   returncode=-9, result_status="execution_failed", detail="deadline exceeded",
+                                   revision=attempt.revision + 1)
+            result = NormalizedResult(ParseStatus.EXECUTION_FAILED, None, None, None, (), "deadline exceeded")
+            execution = ExecutionResult(ExecutionStatus.TIMEOUT, -9, "", "", "deadline exceeded",
+                                        cleanup_complete=True)
+            return completed, result, execution, None
+
+        with patch("diamond.workflow.run_persisted", side_effect=persisted_timeout):
+            blocked = asyncio.run(run_step(self.ledger, TASK_ID, snapshot.revision, self.spec.config_digest,
+                str(provider), "fake-only", timeout_seconds=3))
+        self.assertEqual(blocked.status, WorkflowStatus.BLOCKED)
+        self.assertFalse((self.project / "src/value.py").exists())
+        self.assertFalse(any(item.kind == "workflow_verification" for item in self.ledger.evidence(blocked.active_task_id)))
+
+    def test_per_attempt_deadline_validation_boundaries(self) -> None:
+        snapshot = self.workflows.create(self.spec, "deadline-boundaries")
+        provider = self.provider(("def value(): return 42\n", ""))
+        for value in (0, -1, 11, 1.5, True):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                asyncio.run(run_step(self.ledger, TASK_ID, snapshot.revision, self.spec.config_digest,
+                    str(provider), "fake-only", timeout_seconds=value))
+
+    def test_single_file_calculator_contract_publishes_verified_index(self) -> None:
+        html = ("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<style>body{max-width:24rem;margin:auto}button{min-width:3rem}</style></head>"
+                "<body><output id='display'>0</output><button id='clear'>C</button>"
+                "<script>document.querySelector('#clear').onclick=()=>"
+                "document.querySelector('#display').textContent='0'</script></body></html>\n")
+        check = TestCommand("calculator index", (sys.executable, "-B", "-c",
+            "from pathlib import Path; p=Path('index.html'); s=p.read_text(); "
+            "assert p.is_file() and '<style>' in s and '<script>' in s and \"id='display'\" in s"))
+        self.spec = replace(self.spec, objective="Create a self-contained calculator in index.html",
+                            owned_paths=("index.html",), tests=(check,), builder_provider=Provider.FREELLMAPI,
+                            correction_round_limit=0)
+        created = self.workflows.create(self.spec, "calculator-create")
+        result = self.step(created, self.provider((html, "")))
+        self.assertEqual(result.status, WorkflowStatus.VERIFIED, result.detail)
+        target = self.project / "index.html"
+        self.assertEqual(target.read_text(), html)
+        evidence = next(item.to_dict()["payload"] for item in self.ledger.evidence(result.active_task_id)
+                        if item.kind == "workflow_verification")
+        self.assertTrue(evidence["passed"])
+        self.assertEqual(evidence["candidate_digest"], digest_text(result.manifest_json))
+        self.assertEqual(evidence["artifacts"][0]["relative_path"], "index.html")
+        self.assertEqual(evidence["artifacts"][0]["digest_sha256"], hashlib.sha256(html.encode()).hexdigest())
+
+    def test_one_shot_failed_trusted_test_does_not_publish_candidate(self) -> None:
+        self.spec = replace(self.spec, owned_paths=("src/value.py",), correction_round_limit=0)
+        created = self.workflows.create(self.spec, "one-shot-create")
+        provider = self.provider(("def value(): return 0\n", ""))
+        failed = self.step(created, provider)
+        self.assertEqual(failed.status, WorkflowStatus.BLOCKED)
+        self.assertFalse((self.project / "src/value.py").exists())
+        self.assertFalse(any(item.kind == "workflow_verification" for item in self.ledger.evidence(failed.active_task_id)))
+        self.assertTrue(any(item.kind == "test_result" for item in self.ledger.evidence(failed.active_task_id)))
+
+    def test_one_shot_verification_timeout_does_not_publish_candidate(self) -> None:
+        slow = TestCommand("bounded slow check", (sys.executable, "-B", "-c", "import time; time.sleep(3)"),
+                           timeout_seconds=10, output_limit=1024)
+        self.spec = replace(self.spec, owned_paths=("src/value.py",), tests=(slow,),
+                            correction_round_limit=0, timeout_seconds=1)
+        created = self.workflows.create(self.spec, "one-shot-timeout-create")
+        provider = self.provider(("def value(): return 42\n", ""))
+        result = self.step(created, provider)
+        self.assertEqual(result.status, WorkflowStatus.BLOCKED)
+        self.assertFalse((self.project / "src/value.py").exists())
+        records = self.ledger.evidence(result.active_task_id)
+        outcome = next(item.to_dict()["payload"]["outcome"] for item in records if item.kind == "test_result")
+        self.assertNotEqual(outcome["execution_status"], "succeeded")
+        self.assertFalse(any(item.kind == "workflow_verification" for item in records))
+
+    def test_directory_replacement_and_traversal_are_rejected_before_publication(self) -> None:
+        directory_spec = replace(self.spec, owned_paths=("src",))
+        with self.assertRaisesRegex(ValidationError, "replaces a directory"):
+            apply_response(directory_spec, directory_spec.initial_manifest_json,
+                           {"files": [{"relative_path": "src", "base_sha256": None,
+                                        "content": "<!doctype html>"}], "summary": "invalid directory"})
+        self.assertTrue((self.project / "src").is_dir())
+        for path in ("../outside.html", "/tmp/outside.html", "sub/../../outside.html"):
+            with self.subTest(path=path), self.assertRaises(ValidationError):
+                replace(self.spec, owned_paths=(path,))
+
     def test_debugger_reproduces_actual_failure_then_fixes_and_passes_same_test(self) -> None:
         provider = self.provider(("def value(): return 41\n", "def value(): return 42\n"))
         failed = self.step(self.workflows.create(self.spec, "create"), provider)

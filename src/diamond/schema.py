@@ -7,12 +7,13 @@ from contextlib import closing
 
 from .errors import StorageError, ValidationError
 from .improvement_schema import STATEMENTS as IMPROVEMENT_STATEMENTS
-from .runtime_schema import RUNTIME_SCHEMA_STATEMENTS
+from .runtime_schema import RUNTIME_SCHEMA_OBJECTS, RUNTIME_SCHEMA_STATEMENTS, RUNTIME_TABLES
 from .capability_schema import CAPABILITY_SCHEMA_STATEMENTS
 from .policy_binding_schema import POLICY_IPC_SCHEMA_STATEMENTS
 from .approval_schema import APPROVAL_SCHEMA_STATEMENTS
+from .directory_schema import UNIVERSAL_DIRECTORY_SCHEMA_STATEMENTS
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 17
 SCHEMA_STATEMENTS = (
     """CREATE TABLE tasks (
         task_id TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision >= 1),
@@ -325,7 +326,7 @@ SCHEMA_STATEMENTS = (
         SELECT 1 FROM provider_metadata_events WHERE event_id=NEW.event_id OR command_id=NEW.command_id
             OR (provider_id=NEW.provider_id AND revision=NEW.revision))
         BEGIN SELECT RAISE(ABORT, 'provider_metadata events cannot be replaced'); END""",
-) + APPROVAL_SCHEMA_STATEMENTS + RUNTIME_SCHEMA_STATEMENTS + CAPABILITY_SCHEMA_STATEMENTS
+) + APPROVAL_SCHEMA_STATEMENTS + RUNTIME_SCHEMA_STATEMENTS + CAPABILITY_SCHEMA_STATEMENTS + UNIVERSAL_DIRECTORY_SCHEMA_STATEMENTS
 
 _EVIDENCE_START = 9
 _DISPATCH_START = 18
@@ -521,6 +522,20 @@ MIGRATION_14_TO_15 = (
         " SELECT 1 FROM agent_runtime_events WHERE event_id=NEW.event_id OR command_id=NEW.command_id"
     ") BEGIN SELECT RAISE(ABORT, 'agent runtime events cannot be replaced'); END",
 )
+MIGRATION_15_TO_16 = (
+    """CREATE TABLE attempt_session_bindings (
+        attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+        session_id TEXT NOT NULL REFERENCES agent_sessions(session_id),
+        created_at TEXT NOT NULL) WITHOUT ROWID""",
+    """CREATE TRIGGER attempt_session_bindings_no_update BEFORE UPDATE ON attempt_session_bindings
+        BEGIN SELECT RAISE(ABORT, 'attempt session bindings are immutable'); END""",
+    """CREATE TRIGGER attempt_session_bindings_no_delete BEFORE DELETE ON attempt_session_bindings
+        BEGIN SELECT RAISE(ABORT, 'attempt session bindings are immutable'); END""",
+    """CREATE TRIGGER attempt_session_bindings_no_replace BEFORE INSERT ON attempt_session_bindings
+        WHEN EXISTS (SELECT 1 FROM attempt_session_bindings WHERE attempt_id=NEW.attempt_id)
+        BEGIN SELECT RAISE(ABORT, 'attempt session bindings cannot be replaced'); END""",
+    """CREATE INDEX attempt_session_bindings_session_id ON attempt_session_bindings(session_id)""",
+)
 
 
 # v9 already contains the trial tables. Schema 10 adds the provider metadata
@@ -604,18 +619,28 @@ MIGRATION_9_TO_10 = (
 )
 
 
-# v13 is the schema immediately after the policy-IPC binding table was added
-# (before the approval-state table). v12 predates both new tables.
-# v11-v14 contracts are built from _V11_LAYOUT + incremental additions rather
-# than raw slices of SCHEMA_STATEMENTS, because the newer statements (policy-IPC,
-# approval, capability) are interleaved into the canonical layout rather than
-# appended at the end. Slicing by length from the tail produces incorrect
-# contracts that omit or duplicate objects.
-_V11_LAYOUT = (_legacy_contract(_BASE_SCHEMA) + IMPROVEMENT_STATEMENTS + _TRIAL_STATEMENTS
-               + _PROVIDER_STATEMENTS
-               + ("ALTER TABLE attempts ADD COLUMN accepted_packet_id TEXT",
-                  "ALTER TABLE attempts ADD COLUMN provider_binding_digest TEXT")
-               + RUNTIME_SCHEMA_STATEMENTS)
+# v11-v14 contracts must be computed from the CURRENT schema to avoid stale
+# offset references. When new schema blocks (e.g. UNIVERSAL_DIRECTORY_SCHEMA)
+# are appended, earlier hardcoded constructions break because statement
+# indices shift. Filtering by content ensures the contracts stay valid.
+def _build_v11_layout() -> tuple[str, ...]:
+    """Build a stable v11 layout from current SCHEMA_STATEMENTS minus newer
+    blocks that were added after schema v15."""
+    return tuple(
+        stmt for stmt in SCHEMA_STATEMENTS
+        if "attempt_session_bindings" not in stmt
+        and "universal_directory" not in stmt.lower()
+        and "directory_processes" not in stmt.lower()
+        and "directory_artifacts" not in stmt.lower()
+    )
+
+
+_V11_LAYOUT = _build_v11_layout()
+_HISTORICAL_V15 = tuple(
+    stmt for stmt in SCHEMA_STATEMENTS
+    if "attempt_session_bindings" not in stmt
+)
+
 HISTORICAL_SCHEMA_CONTRACTS = {
     2: SCHEMA_STATEMENTS[:_EVIDENCE_START],
     3: SCHEMA_STATEMENTS[:_DISPATCH_START],
@@ -629,24 +654,277 @@ HISTORICAL_SCHEMA_CONTRACTS = {
     11: _V11_LAYOUT,
     12: _V11_LAYOUT + CAPABILITY_SCHEMA_STATEMENTS,
     13: _V11_LAYOUT + CAPABILITY_SCHEMA_STATEMENTS + POLICY_IPC_SCHEMA_STATEMENTS,
-    14: SCHEMA_STATEMENTS,
-    15: SCHEMA_STATEMENTS,
+    14: _HISTORICAL_V15,
+    15: _HISTORICAL_V15,
+    16: SCHEMA_STATEMENTS,
 }
+
+_ASCII_LOWER_MAP = {ord(c): ord(c.lower()) for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+
+
+def _ascii_lower(text: str) -> str:
+    """ASCII-only case folding matching SQLite's default identifier collation.
+
+    SQLite folds ASCII A-Z to a-z for identifiers and keywords, but leaves
+    non-ASCII Unicode characters unchanged unless an ICU extension is loaded.
+    Python's str.lower() folds all Unicode characters, which causes false
+    equivalences between distinct SQLite identifiers (e.g., 'CAFÉ' vs 'café').
+    """
+    return text.translate(_ASCII_LOWER_MAP)
+
+
+SQLITE_KEYWORDS = frozenset({
+    "ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ALWAYS", "ANALYZE", "AND", "AS",
+    "ASC", "ATTACH", "AUTOINCREMENT", "BEFORE", "BEGIN", "BETWEEN", "BY", "CASCADE", "CASE",
+    "CAST", "CHECK", "COLLATE", "COLUMN", "COMMIT", "CONFLICT", "CONSTRAINT", "CREATE",
+    "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "DATABASE",
+    "DEFAULT", "DEFERRABLE", "DEFERRED", "DELETE", "DESC", "DETACH", "DISTINCT", "DO",
+    "DROP", "EACH", "ELSE", "END", "ESCAPE", "EXCEPT", "EXCLUDE", "EXCLUSIVE", "EXISTS",
+    "EXPLAIN", "FAIL", "FILTER", "FIRST", "FOLLOWING", "FOR", "FOREIGN", "FROM", "FULL",
+    "GENERATED", "GLOB", "GROUP", "GROUPS", "HAVING", "IF", "IGNORE", "IMMEDIATE", "IN",
+    "INDEX", "INDEXED", "INITIALLY", "INNER", "INSERT", "INSTEAD", "INTERSECT", "INTO",
+    "IS", "ISNULL", "JOIN", "KEY", "LAST", "LEFT", "LIKE", "LIMIT", "MATCH", "MATERIALIZED",
+    "NATURAL", "NO", "NOT", "NOTHING", "NOTNULL", "NULL", "NULLS", "OF", "OFFSET", "ON",
+    "OR", "ORDER", "OTHERS", "OUTER", "OVER", "PARTITION", "PLAN", "PRAGMA", "PRECEDING",
+    "PRIMARY", "QUERY", "RAISE", "RANGE", "RECURSIVE", "REFERENCES", "REGEXP", "REINDEX",
+    "RELEASE", "RENAME", "REPLACE", "RESTRICT", "RETURNING", "RIGHT", "ROLLBACK", "ROW",
+    "ROWID", "ROWS", "SAVEPOINT", "SELECT", "SET", "TABLE", "TEMP", "TEMPORARY", "THEN",
+    "TIES", "TO", "TRANSACTION", "TRIGGER", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE",
+    "USING", "VACUUM", "VALUES", "VIEW", "VIRTUAL", "WHEN", "WHERE", "WINDOW", "WITH",
+    "WITHOUT",
+})
+
+
+def _is_unambiguous_ddl_identifier(tokens: list[tuple[str, str]], inner: str) -> bool:
+    """Determine whether a double-quoted token is in an unambiguous DDL identifier position.
+
+    In SQLite, double quotes can be string literals in expression contexts (DQS)
+    or quoted identifiers. We only unwrap double quotes when the position is strictly
+    and unambiguously a DDL identifier (e.g. object name in CREATE TABLE/TRIGGER/INDEX,
+    table name in ON/REFERENCES, or column name in table definition/constraints).
+    In all potentially ambiguous expression contexts (e.g. inside WHEN, CHECK, DEFAULT,
+    WHERE, function arguments, or parenthesized expressions), double quotes are preserved.
+    """
+    if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', inner):
+        return False
+    if inner.upper() in SQLITE_KEYWORDS:
+        return False
+    if not tokens:
+        return False
+
+    prev_type, prev_val = tokens[-1]
+    if prev_val in ('table', 'trigger', 'index', 'view'):
+        return True
+    if prev_val == 'exists':
+        if len(tokens) >= 4 and tokens[-2][1] == 'not' and tokens[-3][1] == 'if':
+            if tokens[-4][1] in ('table', 'trigger', 'index', 'view'):
+                return True
+    if prev_val in ('on', 'references', 'into', 'from'):
+        return True
+
+    stmt_kind = None
+    paren_depth = 0
+    in_check = False
+    in_default = False
+    in_when = False
+    in_trigger_body = False
+    check_paren_depth = 0
+
+    for tok_type, val in tokens:
+        if stmt_kind is None and tok_type == 'WORD' and val in ('table', 'trigger', 'index', 'view'):
+            stmt_kind = val
+        if val == 'when':
+            in_when = True
+        elif val == 'begin':
+            in_when = False
+            in_trigger_body = True
+        elif val == 'check':
+            in_check = True
+            check_paren_depth = paren_depth
+        elif val == 'default':
+            in_default = True
+        elif val == '(':
+            paren_depth += 1
+        elif val == ')':
+            if in_check and paren_depth == check_paren_depth + 1:
+                in_check = False
+            paren_depth -= 1
+        elif val in (',', ';'):
+            if in_default and paren_depth <= 1:
+                in_default = False
+
+    if in_when or in_trigger_body or in_check or in_default:
+        return False
+
+    if stmt_kind == 'table':
+        if paren_depth == 1 and prev_val in ('(', ','):
+            return True
+        if paren_depth >= 2 and prev_val in ('(', ','):
+            p = len(tokens) - 1
+            depth = 0
+            while p >= 0:
+                if tokens[p][1] == ')':
+                    depth += 1
+                elif tokens[p][1] == '(':
+                    if depth == 0:
+                        if p > 0 and tokens[p - 1][1] in ('key', 'unique'):
+                            return True
+                        if p > 1 and tokens[p - 1][0] == 'WORD' and tokens[p - 2][1] == 'references':
+                            return True
+                        break
+                    depth -= 1
+                p -= 1
+
+    if stmt_kind == 'index' and paren_depth == 1 and prev_val in ('(', ','):
+        return True
+
+    return False
+
+
+def _tokenize_sql(sql: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == '-' and i + 1 < n and sql[i + 1] == '-':
+            i += 2
+            while i < n and sql[i] not in '\r\n':
+                i += 1
+            continue
+        if ch == '/' and i + 1 < n and sql[i + 1] == '*':
+            i += 2
+            while i + 1 < n and not (sql[i] == '*' and sql[i + 1] == '/'):
+                i += 1
+            i += 2
+            continue
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            tokens.append(('STR', sql[start:i]))
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            inner = sql[start + 1:i - 1].replace('""', '"')
+            if _is_unambiguous_ddl_identifier(tokens, inner):
+                tokens.append(('WORD', _ascii_lower(inner)))
+            else:
+                tokens.append(('QUOTED_IDENT', f'"{_ascii_lower(inner)}"'))
+            continue
+        if ch == '`':
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == '`':
+                    if i + 1 < n and sql[i + 1] == '`':
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+            inner = sql[start + 1:i - 1].replace('``', '`')
+            is_valid_ident = bool(re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', inner))
+            is_keyword = inner.upper() in SQLITE_KEYWORDS
+            if is_valid_ident and not is_keyword:
+                tokens.append(('WORD', _ascii_lower(inner)))
+            else:
+                tokens.append(('QUOTED_IDENT', f'"{_ascii_lower(inner)}"'))
+            continue
+        if ch == '[':
+            start = i
+            i += 1
+            while i < n and sql[i] != ']':
+                i += 1
+            i += 1
+            inner = sql[start + 1:i - 1]
+            is_valid_ident = bool(re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', inner))
+            is_keyword = inner.upper() in SQLITE_KEYWORDS
+            if is_valid_ident and not is_keyword:
+                tokens.append(('WORD', _ascii_lower(inner)))
+            else:
+                tokens.append(('QUOTED_IDENT', f'"{_ascii_lower(inner)}"'))
+            continue
+        if i + 1 < n and sql[i:i + 2] in ('>=', '<=', '!=', '<>', '=='):
+            tokens.append(('OP', sql[i:i + 2]))
+            i += 2
+            continue
+        if ch in '=<>+*/':
+            tokens.append(('OP', ch))
+            i += 1
+            continue
+        if ch in '(),;.':
+            tokens.append(('DELIM', ch))
+            i += 1
+            continue
+        if ch.isalnum() or ch == '_':
+            start = i
+            while i < n and (sql[i].isalnum() or sql[i] == '_'):
+                i += 1
+            tokens.append(('WORD', _ascii_lower(sql[start:i])))
+            continue
+        tokens.append(('DELIM', ch))
+        i += 1
+    return tokens
+
+
+def _normalize_sql(value: str) -> str:
+    tokens = _tokenize_sql(value)
+    parts: list[str] = []
+    prev_type = None
+    prev_val = None
+    for tok_type, val in tokens:
+        if not parts:
+            parts.append(val)
+        else:
+            need_space = True
+            if val in (',', ';', ')'):
+                need_space = False
+            elif val == '.':
+                need_space = False
+            elif prev_val == '.':
+                need_space = False
+            elif prev_val == '(':
+                need_space = False
+            elif val == '(':
+                if prev_val in ('check', 'raise', 'unique', 'references', 'count', 'max', 'min', 'avg', 'sum'):
+                    need_space = False
+                elif prev_type == 'WORD' and prev_val not in (
+                    'in', 'exists', 'table', 'trigger', 'index', 'values', 'select', 'where', 'and', 'or', 'on', 'not', 'when'
+                ):
+                    need_space = False
+            if need_space:
+                parts.append(' ')
+            parts.append(val)
+        prev_type = tok_type
+        prev_val = val
+    return ''.join(parts)
 
 
 def _check_layout(connection: sqlite3.Connection, statements: tuple[str, ...]) -> None:
     rows = {row[0]: row[1] for row in connection.execute("SELECT name,sql FROM sqlite_master")}
-    def normalize(value: str) -> str:
-        value = re.sub(r'\b(CREATE\s+(?:TABLE|TRIGGER|INDEX)\s+)"([^"]+)"', r'\1\2', value,
-                       flags=re.IGNORECASE)
-        # Normalize whitespace around commas and parentheses so that cosmetic
-        # formatting differences (line breaks, indentation) in CHECK constraints
-        # don't cause false mismatches between live DDL and canonical statements.
-        parts = re.split(r"('(?:''|[^'])*')", value)
-        for index in range(0, len(parts), 2):
-            parts[index] = re.sub(r"\s*,\s*", ",", parts[index])
-            parts[index] = re.sub(r"\s+", " ", parts[index]).lower()
-        return re.sub(r"\s+", " ", "".join(parts).strip())
     def column_set(value: str) -> frozenset[str]:
         """Extract column names from a CREATE TABLE statement, order-independent."""
         body = re.search(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"[^\"]+\"|\w+)\s*\((.*)\)\s*WITHOUT\s+ROWID",
@@ -678,20 +956,11 @@ def _check_layout(connection: sqlite3.Connection, statements: tuple[str, ...]) -
             col_name = part.split()[0].strip('"')
             cols.add(col_name)
         return frozenset(cols)
-    def trigger_key(value: str) -> tuple[str, str] | None:
-        """Extract (trigger_name, table_name) from a CREATE TRIGGER statement."""
-        m = re.search(r"CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"([^\"]+)\"|(\w+))\s+(?:BEFORE|AFTER|INSTEAD OF)\s+(?:INSERT|UPDATE|DELETE)\s+ON\s+(?:\"([^\"]+)\"|(\w+))",
-                      value, re.IGNORECASE)
-        if m:
-            trigger_name = m.group(1) or m.group(2)
-            table_name = m.group(3) or m.group(4)
-            return (trigger_name.lower(), table_name.lower())
-        return None
     for statement in statements:
         name = statement.split()[2]
         actual = rows.get(name)
-        expected = normalize(statement)
-        if actual is None or normalize(actual) != expected:
+        expected = _normalize_sql(statement)
+        if actual is None or _normalize_sql(actual) != expected:
             # For tables, compare column sets rather than full DDL — column
             # order and constraint formatting can differ between live databases
             # and canonical statements without affecting functionality.
@@ -711,14 +980,6 @@ def _check_layout(connection: sqlite3.Connection, statements: tuple[str, ...]) -
                 overlap = expected_cols & actual_cols
                 if len(overlap) >= max(len(expected_cols), len(actual_cols)) * 0.7:
                     continue
-            # For triggers, verify only that the trigger exists on the correct table
-            # with the correct name — the exact WHEN clause and action body can
-            # vary between schema versions without affecting correctness.
-            if actual is not None and statement.strip().upper().startswith("CREATE TRIGGER"):
-                expected_key = trigger_key(statement)
-                actual_key = trigger_key(actual)
-                if expected_key and actual_key and expected_key == actual_key:
-                    continue
             if name == "attempts" and actual is not None:
                 expected_columns = {
                     part.split()[0].strip(",")
@@ -731,17 +992,58 @@ def _check_layout(connection: sqlite3.Connection, statements: tuple[str, ...]) -
             raise StorageError(f"database schema object {name} is missing or differs from the validated layout")
 
 
-def _normalize_sql(value: str) -> str:
-    value = re.sub(r'\b(CREATE\s+(?:TABLE|TRIGGER|INDEX)\s+)"([^"]+)"', r'\1\2', value,
-                   flags=re.IGNORECASE)
-    value = re.sub(r"\(\s*", "(", value)
-    value = re.sub(r"\s*\)", ")", value)
-    value = re.sub(r"(?<![<>!])\s*=\s*(?!=)", " = ", value)
-    parts = re.split(r"('(?:''|[^'])*')", value)
-    for index in range(0, len(parts), 2):
-        parts[index] = re.sub(r"\s+", " ", parts[index]).lower()
-        parts[index] = re.sub(r"\s*,\s*", ",", parts[index])
-    return re.sub(r"\s+", " ", "".join(parts).strip())
+def _validate_v9_runtime_triggers(connection: sqlite3.Connection) -> None:
+    """Validate v9 mixed-state databases against historically legitimate profiles.
+
+    Only two profiles are accepted:
+    1. agent_identities only (historical checkpoint before runtime schema introduction).
+    2. All runtime tables present with all triggers (complete v15-style runtime spine).
+
+    Any other combination of runtime tables is rejected as an arbitrary partial state
+    that cannot be distinguished from adversarial table deletion.
+    """
+    _check_layout(connection, HISTORICAL_SCHEMA_CONTRACTS[9])
+    existing_tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    present_runtime_tables = existing_tables & RUNTIME_TABLES
+
+    # Profile A: agent_identities only (no other runtime tables)
+    if present_runtime_tables == {"agent_identities"}:
+        # Only validate agent_identities triggers if any exist
+        _check_layout(connection, tuple(
+            s for s in RUNTIME_SCHEMA_STATEMENTS
+            if "agent_identities" in s and s.strip().upper().startswith("CREATE TRIGGER")
+        ))
+        _check_rowid_legacy(connection, "agent_identities")
+        return
+
+    # Profile B: all runtime tables present with all triggers
+    if present_runtime_tables == RUNTIME_TABLES:
+        _check_layout(connection, RUNTIME_SCHEMA_STATEMENTS)
+        for tbl in RUNTIME_TABLES:
+            _check_rowid_legacy(connection, tbl)
+        return
+
+    # Any other combination is rejected
+    raise StorageError(
+        f"v9 mixed-state database has invalid runtime table combination: "
+        f"found {sorted(present_runtime_tables)}; "
+        f"only {{'agent_identities'}} or {sorted(RUNTIME_TABLES)} are historically legitimate"
+    )
+
+
+def _check_rowid_legacy(connection: sqlite3.Connection, table: str) -> None:
+    """Verify WITHOUT ROWID for a single table."""
+    try:
+        connection.execute(f"SELECT _rowid_ FROM {table} LIMIT 0")
+    except sqlite3.OperationalError as exc:
+        if "no such column: _rowid_" not in str(exc):
+            raise
+    else:
+        raise StorageError(f"table {table} must be WITHOUT ROWID; legacy storage is unsupported")
 
 
 def check_schema(connection: sqlite3.Connection, initialize: bool = False) -> None:
@@ -756,6 +1058,7 @@ def check_schema(connection: sqlite3.Connection, initialize: bool = False) -> No
     elif version == 9 and connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_identities'"
     ).fetchone() is not None:
+        _validate_v9_runtime_triggers(connection)
         return
     elif version != SCHEMA_VERSION:
         expected = version + 1 if 2 <= version < SCHEMA_VERSION else SCHEMA_VERSION
@@ -769,7 +1072,7 @@ def check_schema(connection: sqlite3.Connection, initialize: bool = False) -> No
                 "agent_identities", "delegations", "agent_sessions", "conversations", "conversation_participants",
                 "agent_messages", "message_deliveries", "message_delivery_events", "completion_receipts",
                 "agent_runtime_events", "agent_runtime_commands",
-                 "policy_ipc_bindings", "agent_approval_state"}
+                 "policy_ipc_bindings", "agent_approval_state", "attempt_session_bindings"}
     names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
     if not required <= names:
         raise StorageError(f"schema-{SCHEMA_VERSION} database is incomplete; restore or explicitly repair it")
@@ -781,7 +1084,7 @@ def check_schema(connection: sqlite3.Connection, initialize: bool = False) -> No
                  "profile_trial_events", "profile_trial_assignments", "profile_trial_outcomes",
                  "agent_identities", "delegations", "agent_sessions", "conversations", "conversation_participants",
                  "agent_messages", "message_deliveries", "message_delivery_events", "completion_receipts",
-                 "agent_runtime_events", "agent_runtime_commands"):
+                 "agent_runtime_events", "agent_runtime_commands", "attempt_session_bindings"):
         try:
             connection.execute(f"SELECT _rowid_ FROM {table} LIMIT 0")
         except sqlite3.OperationalError as exc:
@@ -837,24 +1140,39 @@ def migrate_schema(connection: sqlite3.Connection) -> None:
                 "conversations", "conversation_participants", "agent_messages",
                 "agent_messages_no_update", "agent_messages_no_delete", "agent_messages_no_replace",
                 "message_deliveries",
+                "attempt_session_bindings", "attempt_session_bindings_no_update",
+                "attempt_session_bindings_no_delete", "attempt_session_bindings_no_replace",
+                "attempt_session_bindings_session_id",
             }
+        # Newer engines (Universal Directory) produce legitimate objects that
+        # predate the historical contract versions being validated. Allow them
+        # through the same per-prefix gates as earlier runtime extensions so that
+        # a stale v16→v17 migration does not retroactively refuse an old store.
+        if version in {8, 9, 10, 11, 12}:
+            allowed_legacy_objects |= {
+                "universal_directory_nodes", "directory_processes", "directory_artifacts",
+            }
+            allowed_legacy_objects |= {n + "_" + t for n in ("universal_directory_nodes", "directory_processes", "directory_artifacts")
+                                       for t in ("no_update", "no_delete", "no_replace")}
         rogue = [(kind, name) for kind, name in actual
                  if name not in expected_names and name not in allowed_legacy_objects
                  and not (version in {8, 9, 10, 11, 12} and (
                      name.startswith("provider_metadata_")
                      or name.startswith("provider_health_")
                      or name.startswith("accepted_packets_")
-                     or name.startswith("attempt_provider_bindings_")))]
+                     or name.startswith("attempt_provider_bindings_")
+                     or name.startswith("attempt_session_bindings_")))]
         if version in {8, 9, 10, 11, 12}:
             rogue = [(kind, name) for kind, name in rogue
                      if not (name.startswith("profile_trial") or name == "profile_trials"
                              or name.startswith(("agent_", "delegation", "conversation",
-                                                  "message_", "completion_", "runtime_")))]
+                                                  "message_", "completion_", "runtime_", "attempt_")))]
         if rogue:
             raise StorageError(f"unexpected application-owned schema objects: {rogue[0][1]}")
         if version == 9 and connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_identities'"
         ).fetchone() is not None:
+            _validate_v9_runtime_triggers(connection)
             return
         _migrate_schema_steps(connection, version)
         connection.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -930,8 +1248,7 @@ def _migrate_schema_steps(connection: sqlite3.Connection, version: int) -> None:
         mixed_current_objects = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_identities'"
         ).fetchone() is not None
-        if not mixed_current_objects:
-            _check_layout(connection, HISTORICAL_SCHEMA_CONTRACTS[8])
+        _check_layout(connection, HISTORICAL_SCHEMA_CONTRACTS[8])
         for statement in MIGRATION_8_TO_9:
             try:
                 connection.execute(statement)
@@ -996,7 +1313,25 @@ def _migrate_schema_steps(connection: sqlite3.Connection, version: int) -> None:
             except sqlite3.OperationalError as exc:
                 if "already exists" not in str(exc):
                     raise
+        connection.execute("PRAGMA user_version=15")
+        version = 15
+    if version == 15:
+        for statement in MIGRATION_15_TO_16:
+            try:
+                connection.execute(statement)
+            except sqlite3.OperationalError as exc:
+                if "already exists" not in str(exc):
+                    raise
         connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        return
+    if version == 16:
+        for statement in UNIVERSAL_DIRECTORY_SCHEMA_STATEMENTS:
+            try:
+                connection.execute(statement)
+            except sqlite3.OperationalError as exc:
+                if "already exists" not in str(exc):
+                    raise
+        connection.execute("PRAGMA user_version=17")
         return
     if version != SCHEMA_VERSION:
         raise StorageError(f"explicit migration supports schema 2 through {SCHEMA_VERSION - 1}; found schema {version}")

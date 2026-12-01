@@ -42,15 +42,15 @@ class RoutingPolicy:
 
 # Default routing rules when not configured in TOML
 _DEFAULT_RULES: dict[Role, tuple[Provider, tuple[Provider, ...]]] = {
-    Role.BUILDER: (Provider.CLAUDE, (Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT, Provider.ANTIGRAVITY, Provider.GEMINI)),
-    Role.DEBUGGER: (Provider.CODEX, (Provider.CLAUDE, Provider.OMNIRUSH, Provider.COPILOT, Provider.ANTIGRAVITY, Provider.GEMINI)),
-    Role.INTEGRATOR: (Provider.CLAUDE, (Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT)),
-    Role.QA: (Provider.COPILOT, (Provider.CODEX, Provider.CLAUDE, Provider.OMNIRUSH)),
-    Role.REVIEWER: (Provider.CODEX, (Provider.CLAUDE, Provider.OMNIRUSH, Provider.COPILOT)),
-    Role.RELEASE: (Provider.COPILOT, (Provider.CODEX, Provider.CLAUDE, Provider.OMNIRUSH)),
-    Role.PLANNER: (Provider.CLAUDE, (Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT)),
-    Role.RESEARCHER: (Provider.CLAUDE, (Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT)),
-    Role.ARCHITECT: (Provider.CLAUDE, (Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT)),
+    Role.BUILDER: (Provider.FREELLMAPI, (Provider.CLAUDE, Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT, Provider.ANTIGRAVITY, Provider.GEMINI)),
+    Role.DEBUGGER: (Provider.FREELLMAPI, (Provider.CODEX, Provider.CLAUDE, Provider.OMNIRUSH, Provider.COPILOT, Provider.ANTIGRAVITY, Provider.GEMINI)),
+    Role.INTEGRATOR: (Provider.FREELLMAPI, (Provider.CLAUDE, Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT)),
+    Role.QA: (Provider.FREELLMAPI, (Provider.COPILOT, Provider.CODEX, Provider.CLAUDE, Provider.OMNIRUSH)),
+    Role.REVIEWER: (Provider.FREELLMAPI, (Provider.CODEX, Provider.CLAUDE, Provider.OMNIRUSH, Provider.COPILOT)),
+    Role.RELEASE: (Provider.FREELLMAPI, (Provider.COPILOT, Provider.CODEX, Provider.CLAUDE, Provider.OMNIRUSH)),
+    Role.PLANNER: (Provider.FREELLMAPI, (Provider.CLAUDE, Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT)),
+    Role.RESEARCHER: (Provider.FREELLMAPI, (Provider.CLAUDE, Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT)),
+    Role.ARCHITECT: (Provider.FREELLMAPI, (Provider.CLAUDE, Provider.CODEX, Provider.OMNIRUSH, Provider.COPILOT)),
 }
 
 
@@ -61,9 +61,15 @@ def load_routing_policy(config: DiamondConfig) -> RoutingPolicy:
     rules: dict[Role, RoutingRule] = {}
     if not isinstance(config, DiamondConfig):
         raise ValidationError("routing policy requires a validated DiamondConfig")
-    for role, (_, defaults) in _DEFAULT_RULES.items():
+    for role, (default_primary, defaults) in _DEFAULT_RULES.items():
         primary = config.roles[role]
-        fallbacks = tuple(provider for provider in defaults if provider != primary)
+        all_candidates = (default_primary, *defaults)
+        fallbacks = tuple(
+            provider for provider in all_candidates
+            if provider != primary
+            and provider in config.providers
+            and config.providers[provider].enabled
+        )
         rules[role] = RoutingRule(
             role=role,
             primary=primary,
@@ -76,6 +82,8 @@ def load_routing_policy(config: DiamondConfig) -> RoutingPolicy:
 
 
 def _reachable(config: DiamondConfig, provider: Provider) -> bool:
+    if provider not in config.providers:
+        return False
     executable = config.providers[provider].executable
     if os.path.isabs(executable):
         return os.path.isfile(executable) and os.access(executable, os.X_OK)

@@ -45,15 +45,22 @@ def validate_agent_id(value: object) -> str:
     return value
 
 
-def agent_config_dir(state_dir: Path, agent_id: str) -> Path:
-    """Resolve the per-agent Claude configuration directory.
+def agent_config_dir(state_dir: Path, agent_id: str, attempt_id: str | None = None) -> Path:
+    """Resolve the persistent per-agent Claude configuration directory.
 
     The directory lives under ``<state_dir>/agents/<agent_id>/claude-config/``
-    so that concurrent agents never share Claude's session/auth state.
+    so that Claude Code session history and transcripts remain stable across
+    attempts for the same agent, preserving session continuity for ``--resume``.
+    Attempt-specific policy hook settings are isolated separately via ``--settings``.
     """
     if not isinstance(state_dir, Path):
         raise ValidationError("state_dir must be a pathlib.Path")
     validate_agent_id(agent_id)
+    if attempt_id is not None:
+        if not isinstance(attempt_id, str) or not attempt_id.strip():
+            raise ValidationError("attempt_id must be a non-empty string")
+        if "/" in attempt_id or "\\" in attempt_id or ".." in attempt_id:
+            raise ValidationError("attempt_id must not contain path traversal characters")
     directory = state_dir / "agents" / agent_id / "claude-config"
     if ".." in directory.parts:
         raise ValidationError("agent config dir must not contain traversal components")

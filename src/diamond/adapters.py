@@ -102,8 +102,10 @@ def build_invocation(provider: Provider, executable: str, prompt: str, *,
     if json_schema is not None and json_schema_path is not None:
         raise ValidationError("provider JSON schema must use either inline or file-backed form")
     if provider_tools is not None:
-        if provider is not Provider.CLAUDE or type(provider_tools) is not tuple:
-            raise ValidationError("exact provider-tool selection is supported only by Claude")
+        if provider not in {Provider.CLAUDE, Provider.FREELLMAPI} or type(provider_tools) is not tuple:
+            raise ValidationError("exact provider-tool selection requires a Claude CLI provider")
+        if provider is Provider.FREELLMAPI and provider_tools:
+            raise ValidationError("FreeLLMAPI direct diagnostics can only disable all Claude tools")
         for tool in provider_tools:
             text(tool, "provider tool", 128)
     if provider is Provider.GEMINI:
@@ -156,7 +158,9 @@ def build_invocation(provider: Provider, executable: str, prompt: str, *,
     argv = [executable, "-p", "--output-format", "json", "--no-session-persistence",
             "--permission-mode", "plan" if permission_mode is PermissionMode.PLAN else "dontAsk"]
     if provider_tools is not None:
-        argv.extend(("--safe-mode", "--permission-prompts", "none", "--tools", " ".join(provider_tools),
+        if provider is Provider.CLAUDE:
+            argv.append("--safe-mode")
+        argv.extend(("--permission-prompts", "none", "--tools", " ".join(provider_tools),
                      "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'))
     if json_schema is not None:
         argv.extend(("--json-schema", json_schema))

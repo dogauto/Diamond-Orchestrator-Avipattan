@@ -131,11 +131,29 @@ class AdapterTests(ProjectCase):
         result = asyncio.run(run(build_invocation(Provider.OMNIRUSH, str(sleeper), "prompt"), self.project,
                                  timeout_seconds=0.1, output_limit=128))
         self.assertEqual(result.status, ExecutionStatus.TIMEOUT)
+        self.assertIsNotNone(result.stream_timing)
+        self.assertIsNone(result.stream_timing.first_stdout_ms)
+        self.assertIsNone(result.stream_timing.last_activity_ms)
         noisy = self.fake("supervisor noisy", "sys.stdout.write('x' * 1000000); sys.stdout.flush()")
         result = asyncio.run(run(build_invocation(Provider.OMNIRUSH, str(noisy), "prompt"), self.project,
                                  timeout_seconds=2, output_limit=128))
         self.assertEqual(result.status, ExecutionStatus.OUTPUT_LIMIT)
         self.assertLessEqual(len(result.stdout.encode()) + len(result.stderr.encode()), 128)
+
+    def test_supervisor_records_bounded_stream_timing_without_output_content(self) -> None:
+        executable = self.fake("timed output", "print('ready', flush=True)\n"
+                               "time.sleep(0.03)\nprint('warning', file=sys.stderr, flush=True)")
+        result = asyncio.run(run(build_invocation(Provider.OMNIRUSH, str(executable), "private prompt"),
+                                 self.project, timeout_seconds=2))
+        self.assertEqual(result.status, ExecutionStatus.SUCCEEDED)
+        timing = result.stream_timing
+        self.assertIsNotNone(timing)
+        self.assertIsNotNone(timing.first_stdout_ms)
+        self.assertIsNotNone(timing.first_stderr_ms)
+        self.assertGreaterEqual(timing.last_activity_ms, timing.first_stderr_ms)
+        self.assertGreaterEqual(timing.elapsed_ms, timing.last_activity_ms)
+        self.assertNotIn("ready", repr(timing))
+        self.assertNotIn("private prompt", repr(timing))
 
     def test_supervisor_applies_output_limit_across_both_streams(self) -> None:
         noisy = self.fake("supervisor noisy stderr", "sys.stdout.write('x' * 100); sys.stderr.write('y' * 100)")

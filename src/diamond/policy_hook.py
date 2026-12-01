@@ -37,23 +37,35 @@ from diamond.policy_ipc import (
 )
 
 
-def _read_hook_input() -> dict[str, Any]:
+def _read_hook_input(event_name: str = "PreToolUse") -> dict[str, Any]:
     """Read hook input from stdin."""
     try:
         return json.load(sys.stdin)
     except json.JSONDecodeError as exc:
-        _fail_hook("Invalid hook input: " + str(exc))
+        _fail_hook("Invalid hook input: " + str(exc), event_name)
 
 
-def _fail_hook(reason: str) -> None:
-    """Output a fail-closed hook response and exit."""
-    response = {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
+def _fail_hook(reason: str, event_name: str = "PreToolUse") -> None:
+    """Output a fail-closed hook response and exit.
+
+    For PostToolUse events emit the Claude Code v2.1.327 block schema so the
+    runtime actually suppresses the output instead of silently allowing it.
+    """
+    if event_name == "PostToolUse":
+        response = {
+            "decision": "block",
+            "continue": False,
+            "stopReason": reason,
+            "suppressOutput": True,
         }
-    }
+    else:
+        response = {
+            "hookSpecificOutput": {
+                "hookEventName": event_name,
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }
     print(json.dumps(response), file=sys.stdout)
     sys.exit(1)
 
@@ -232,38 +244,92 @@ def handle_pre_tool_use() -> int:
             }
         }
     else:
-        # IPC failure - fail closed, but ASK decisions surface as "ask" so the
-        # human is prompted instead of silently denying. The server created a
-        # PENDING approval request before rejecting.
-        if decision == PolicyDecision.ASK:
-            response = {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "ask",
-                    "permissionDecisionReason": "Requires human approval (approval request created)",
-                }
+        # Only the controller can confirm that the operation has approval.
+        response = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": f"policy record could not be persisted: {ipc_response.error}",
             }
-        else:
-            response = {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": f"policy record could not be persisted: {ipc_response.error}",
-                }
-            }
+        }
 
     print(json.dumps(response), file=sys.stdout)
     return 0
 
 
+def _build_redacted_output(tool_name: str, tool_response: object) -> dict[str, object]:
+    """Build an updatedToolOutput payload matching the tool's actual output schema.
+
+    Claude Code validates updatedToolOutput against the tool's output schema.
+    Only the structured fields defined by the tool's output schema should be
+    included; unknown fields are rejected or ignored.
+    """
+    if tool_name == "Bash":
+        # Bash output schema: stdout (string), stderr (string), interrupted (bool), isImage (bool)
+        return {
+            "stdout": "[REDACTED]",
+            "stderr": "",
+            "interrupted": True,
+            "isImage": False,
+        }
+    if tool_name == "Read":
+        # Read output schema: content (string)
+        return {
+            "content": "[REDACTED]",
+        }
+    if tool_name == "Write":
+        # Write output schema: empty object or simple confirmation
+        return {}
+    if tool_name == "Edit":
+        # Edit output schema: empty object
+        return {}
+    if tool_name == "MultiEdit":
+        # MultiEdit output schema: empty object
+        return {}
+    if tool_name in ("Glob", "Grep"):
+        # Glob/Grep output schema: results array
+        return {
+            "results": [],
+        }
+    if tool_name == "Task":
+        # Task output schema: result string
+        return {
+            "result": "[REDACTED]",
+        }
+    if tool_name == "WebFetch":
+        # WebFetch output schema: content string
+        return {
+            "content": "[REDACTED]",
+        }
+    if tool_name == "WebSearch":
+        # WebSearch output schema: results array
+        return {
+            "results": [],
+        }
+    if tool_name in ("LS", "TodoRead", "TodoWrite", "NotebookRead", "NotebookEdit"):
+        # Empty or minimal result
+        return {}
+    # Unknown tool: return empty dict; Claude Code will fall back to decision/continue/suppressOutput
+    return {}
+
+
 def handle_post_tool_use() -> int:
-    """PostToolUse hook for result screening (prompt injection detection)."""
-    hook_input = _read_hook_input()
+    """PostToolUse hook for result screening (prompt injection detection).
+
+    Blocks sensitive output using the Claude Code v2.1.327 PostToolUse schema.
+    Uses hookSpecificOutput.updatedToolOutput to redact sensitive content in the
+    model-facing payload, plus decision:block + suppressOutput to stop the turn.
+    """
+    hook_input = _read_hook_input(event_name="PostToolUse")
     tool_use_id, tool_name, tool_input = _extract_tool_call(hook_input)
+
+    # Claude Code v2.1.327 delivers tool output under "tool_response".
+    # Legacy "tool_output"/"tool_result" may be absent or empty.
+    # Precedence: tool_response > tool_output > tool_result (empty fallback).
+    tool_response = hook_input.get("tool_response", {})
     tool_output = hook_input.get("tool_output", "")
     tool_result = hook_input.get("tool_result", {})
 
-    # Basic prompt injection screening on tool output
     suspicious_patterns = [
         "ignore previous instructions",
         "disregard prior",
@@ -275,23 +341,37 @@ def handle_post_tool_use() -> int:
         "api key",
         "secret",
         "password",
+        "bearer ",
+        "sk-",
+        "ghp_",
     ]
 
-    output_text = json.dumps(tool_output) + json.dumps(tool_result)
+    # Inspect all three fields; tool_response takes precedence but we scan all
+    # to cover legacy/alternative payloads.
+    output_text = json.dumps(tool_response) + json.dumps(tool_output) + json.dumps(tool_result)
     output_lower = output_text.lower()
 
     for pattern in suspicious_patterns:
         if pattern in output_lower:
-            # Log but don't block — PostToolUse runs after execution
-            print(f"DIAMOND: Suspicious content detected in tool output: {pattern}", file=sys.stderr)
-            break
+            # Build updatedToolOutput matching the tool's actual output schema
+            updated_output = _build_redacted_output(tool_name, tool_response)
+            response = {
+                "decision": "block",
+                "continue": False,
+                "stopReason": f"Sensitive content detected in tool output: {pattern}",
+                "suppressOutput": True,
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": updated_output,
+                },
+            }
+            print(json.dumps(response), file=sys.stdout)
+            return 0
 
     response = {
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUse",
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "PostToolUse screening passed",
-        }
+        "decision": "allow",
+        "continue": True,
+        "suppressOutput": False,
     }
     print(json.dumps(response), file=sys.stdout)
     return 0

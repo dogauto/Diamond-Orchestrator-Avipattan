@@ -15,7 +15,7 @@ from .agent_runtime import (
 )
 from .domain import Provider, Role
 from .errors import CommandConflictError, ConflictError, ExecutionGuardError, NotFoundError, ValidationError
-from .evidence import digest_text
+from .evidence import ExecutionAttempt, digest_text
 from .validation import bounded_int, canonical_json, command_id as validate_command_id, parse_canonical_json, task_id as validate_task_id, text, utc_now
 
 
@@ -411,6 +411,29 @@ class AgentRuntimeStoreMixin:
             self._runtime_save_command(connection, command_id, "session_update_provider", request, updated.to_dict())
             return updated
 
+    def update_session_status(self, session_id: str, status: AgentSessionStatus, command_id: str) -> AgentSession:
+        """Update the status of an existing agent session (e.g. marking failed or cancelled)."""
+        runtime_id(session_id, "session_id")
+        if not isinstance(status, AgentSessionStatus):
+            raise ValidationError("status must be an AgentSessionStatus")
+        request = canonical_json({"operation": "session_update_status", "session_id": session_id,
+                                  "status": status.value})
+        with self._connection(write=True) as connection:
+            previous = self._runtime_command(connection, command_id, request)
+            if previous is not None:
+                return self._session_from_json(previous)
+            row = connection.execute("SELECT * FROM agent_sessions WHERE session_id=?", (session_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"session {session_id} does not exist")
+            current = self._session(row)
+            updated = replace(current, status=status, updated_at=utc_now(), revision=current.revision + 1)
+            connection.execute("UPDATE agent_sessions SET status=?,updated_at=?,revision=? WHERE session_id=? AND revision=?",
+                               (status.value, updated.updated_at, updated.revision, session_id, current.revision))
+            self._runtime_event(connection, "session", session_id, updated.revision, "SESSION_STATUS_UPDATED",
+                                command_id, {"session_id": session_id, "status": status.value})
+            self._runtime_save_command(connection, command_id, "session_update_status", request, updated.to_dict())
+            return updated
+
     def agent_session(self, session_id: str) -> AgentSession:
         runtime_id(session_id, "session_id")
         with self._connection(write=False) as connection:
@@ -447,3 +470,52 @@ class AgentRuntimeStoreMixin:
                 params = (task_id, task_id)
             rows = connection.execute(query + " ORDER BY delegations.created_at, delegations.delegation_id", params).fetchall()
             return tuple(self._delegation(row) for row in rows)
+
+    def register_attempt_session_binding(self, attempt_id: str, session_id: str, command_id: str) -> None:
+        """Bind an execution attempt to an internal AgentSession. Idempotent on retry."""
+        validate_task_id(attempt_id)
+        runtime_id(session_id, "session_id")
+        validate_command_id(command_id)
+        with self._connection(write=True) as connection:
+            row = connection.execute(
+                "SELECT session_id FROM attempt_session_bindings WHERE attempt_id=?", (attempt_id,)
+            ).fetchone()
+            if row is not None:
+                if row["session_id"] != session_id:
+                    raise ConflictError(f"attempt {attempt_id} is already bound to session {row['session_id']}")
+                return
+            if connection.execute("SELECT 1 FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone() is None:
+                raise NotFoundError(f"attempt {attempt_id} does not exist")
+            if connection.execute("SELECT 1 FROM agent_sessions WHERE session_id=?", (session_id,)).fetchone() is None:
+                raise NotFoundError(f"session {session_id} does not exist")
+            connection.execute(
+                "INSERT INTO attempt_session_bindings VALUES (?,?,?)",
+                (attempt_id, session_id, utc_now()),
+            )
+
+    def session_attempts(self, session_id: str) -> tuple[ExecutionAttempt, ...]:
+        """Return all execution attempts bound to this session, in chronological order."""
+        runtime_id(session_id, "session_id")
+        if not self._database_present():
+            return ()
+        with self._connection(write=False) as connection:
+            rows = connection.execute(
+                """SELECT attempts.* FROM attempts
+                   JOIN attempt_session_bindings ON attempt_session_bindings.attempt_id = attempts.attempt_id
+                   WHERE attempt_session_bindings.session_id = ?
+                   ORDER BY attempts.created_at, attempts.attempt_id""",
+                (session_id,)
+            ).fetchall()
+            return tuple(self._decode_attempt(row) for row in rows)
+
+    def attempt_session_id(self, attempt_id: str) -> str | None:
+        """Return the session_id bound to this attempt, or None if not bound."""
+        validate_task_id(attempt_id)
+        if not self._database_present():
+            return None
+        with self._connection(write=False) as connection:
+            row = connection.execute(
+                "SELECT session_id FROM attempt_session_bindings WHERE attempt_id = ?",
+                (attempt_id,)
+            ).fetchone()
+            return row["session_id"] if row else None

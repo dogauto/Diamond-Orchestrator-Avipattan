@@ -365,8 +365,10 @@ class TaskPacket:
             if expected != invocation:
                 raise ValidationError("profile invocation argv differs from its authorized prompt and tool contract")
         if self.provider_tools is not None:
-            if self.provider is not Provider.CLAUDE:
+            if self.provider not in {Provider.CLAUDE, Provider.FREELLMAPI}:
                 raise ValidationError("exact provider-tool selection is unsupported for this provider")
+            if self.provider is Provider.FREELLMAPI and self.provider_tools != ():
+                raise ValidationError("FreeLLMAPI packet may only disable all Claude tools")
             expected = " ".join(self.provider_tools)
             if ("--tools", expected) not in tuple(zip(invocation.argv, invocation.argv[1:])):
                 raise ValidationError("invocation does not enforce the packet provider-tool list")

@@ -28,6 +28,7 @@ import json
 import os
 import re
 import signal
+import sys
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -85,6 +86,8 @@ class ClaudeCodeRuntimeConfig:
     session_id: str | None = None
     ipc_socket_path: Path | None = None
     ipc_capability: str | None = None
+    agent_id: str | None = None
+    internal_session_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_url", normalize_base_url(self.base_url))
@@ -105,6 +108,12 @@ class ClaudeCodeRuntimeConfig:
                 raise ValidationError("ipc socket path must be a pathlib.Path")
             if ".." in self.ipc_socket_path.parts:
                 raise ValidationError("ipc socket path must not contain traversal components")
+        if self.agent_id is not None:
+            from .claude_session import validate_agent_id
+            validate_agent_id(self.agent_id)
+        if self.internal_session_id is not None:
+            from .agent_runtime import runtime_id
+            runtime_id(self.internal_session_id, "internal session id")
 
 
 # ── Version Probe (discover) ────────────────────────────────────────────
@@ -302,42 +311,77 @@ class ClaudeCodeAdapter:
 
         environment = self.build_child_environment()
 
-        # Install Diamond policy hook settings into per-agent config dir
-        if self._runtime_config is not None and self._runtime_config.agent_config_dir is not None:
-            config_dir = self._runtime_config.agent_config_dir
-            self.install_policy_hook(
+        # Resolve execution context per attempt (priority: request fields -> request.runtime_config -> self._runtime_config)
+        req_rc = request.runtime_config if isinstance(request.runtime_config, ClaudeCodeRuntimeConfig) else None
+        adapter_rc = self._runtime_config
+
+        agent_id = request.agent_id or (req_rc.agent_id if req_rc else None) or (adapter_rc.agent_id if adapter_rc else None)
+        internal_session_id = request.session_id or (req_rc.internal_session_id if req_rc else None) or (adapter_rc.internal_session_id if adapter_rc else None)
+        config_dir = request.agent_config_dir or (req_rc.agent_config_dir if req_rc else None) or (adapter_rc.agent_config_dir if adapter_rc else None)
+        ipc_socket_path = request.ipc_socket_path or (req_rc.ipc_socket_path if req_rc else None) or (adapter_rc.ipc_socket_path if adapter_rc else None)
+        ipc_capability = request.ipc_capability or (req_rc.ipc_capability if req_rc else None) or (adapter_rc.ipc_capability if adapter_rc else None)
+        attempt_id = request.correlation_id
+
+        # Determine CLI session UUID (--session-id) if not resuming
+        cli_session_uuid = None
+        if provider_session_id is None:
+            if req_rc is not None and req_rc.session_id is not None:
+                cli_session_uuid = req_rc.session_id
+            elif adapter_rc is not None and adapter_rc.session_id is not None:
+                cli_session_uuid = adapter_rc.session_id
+
+        # Install Diamond policy hook settings into attempt-isolated settings file
+        settings_path = None
+        if config_dir is not None:
+            if agent_id is not None and agent_id != "unknown":
+                from .claude_session import validate_agent_id
+                try:
+                    validate_agent_id(agent_id)
+                except ValidationError as exc:
+                    return self._failed_execution(request, started_at, None, f"invalid agent_id: {exc}")
+            if internal_session_id is not None and internal_session_id != "unknown":
+                from .agent_runtime import runtime_id
+                try:
+                    runtime_id(internal_session_id, "session_id")
+                except ValidationError as exc:
+                    return self._failed_execution(request, started_at, None, f"invalid session_id: {exc}")
+
+            settings_path = self.install_policy_hook(
                 config_dir=config_dir,
-                agent_id=self._runtime_config.session_id or "unknown",
-                session_id=self._runtime_config.session_id or "unknown",
-                provider_session_id=provider_session_id,
+                agent_id=agent_id or "unknown",
+                session_id=internal_session_id or "unknown",
+                provider_session_id=provider_session_id or cli_session_uuid,
                 task_id=request.task_id,
-                attempt_id=None,
+                attempt_id=attempt_id,
                 workspace_root=policy.workspace_root,
                 owned_paths=policy.owned_paths if policy.mode is ExecutionPolicyMode.WRITABLE else (),
                 network_access=policy.network_access,
                 execution_policy_mode=policy.mode.value,
                 delegation_id=None,
                 delegation_scope=(),
-                authorization_evidence=(),
-                ipc_socket_path=self._runtime_config.ipc_socket_path,
-                ipc_capability=self._runtime_config.ipc_capability,
+                authorization_evidence=("task_objective_authorized",) if policy.mode is ExecutionPolicyMode.WRITABLE else (),
+                ipc_socket_path=ipc_socket_path,
+                ipc_capability=ipc_capability,
             )
             environment["CLAUDE_CONFIG_DIR"] = str(config_dir)
 
         command = [str(self._executable), _CLAUDE_PRINT_FLAG, prompt, "--output-format", "json"]
+        if settings_path is not None:
+            command.extend(("--settings", str(settings_path)))
         if provider_session_id is not None:
             # Continuing a controller-owned conversation.  The session id is the
             # previously persisted provider_session_id; the CLI resumes it.
             command.extend(("--resume", provider_session_id))
-        elif self._runtime_config is not None and self._runtime_config.session_id is not None:
+        elif cli_session_uuid is not None:
             # New conversation.  The controller generated the UUID; the CLI
             # echoes it back and we validate it before persisting.
-            command.extend(("--session-id", self._runtime_config.session_id))
+            command.extend(("--session-id", cli_session_uuid))
+        # Model configuration: do not inject auto; require explicit or let CLI default
+        # If caller provided a requested_model, inject it; otherwise let CLI decide.
+        # Do not inject unsupported "auto" which causes "unrecognized_model" and stalls.
+        # FreeLLMAPI's explicit_model validation rejects "auto" - do not inject it.
+        environment.setdefault("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1")
         if policy.mode is ExecutionPolicyMode.READ_ONLY:
-            for name in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                         "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"):
-                environment[name] = "auto"
-            environment.setdefault("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1")
             command.extend(("--restricted", "--permission-mode", "default",
                             "--permission-prompts", "none", "--no-session-persistence",
                             "--tools", "Read,Glob,Grep"))
@@ -352,7 +396,11 @@ class ClaudeCodeAdapter:
                     network_access=policy.network_access,
                     restrict_workspace_reads=True,
                     allow_provider_state_writes=False,
+                    settings_path=settings_path,
+                    ipc_socket_path=ipc_socket_path,
                 )
+                import time
+                exec_start = time.monotonic()
                 process = subprocess.Popen(
                     command,
                     stdin=subprocess.DEVNULL,
@@ -401,12 +449,25 @@ class ClaudeCodeAdapter:
 
             completed_at = utc_now()
 
+            # Diagnostic: capture timing
+            exec_duration = time.monotonic() - exec_start
+            diagnostics: list[str] = []
+            if first_stdout_time:
+                diagnostics.append(f"first_stdout_ms={round((first_stdout_time - exec_start)*1000)}")
+            if first_stderr_time:
+                diagnostics.append(f"first_stderr_ms={round((first_stderr_time - exec_start)*1000)}")
+            diagnostics.append(f"exec_duration_ms={round(exec_duration*1000)}")
+            diagnostics.append(f"stdout_bytes={len(stdout or '')}")
+            diagnostics.append(f"stderr_bytes={len(stderr or '')}")
+
             # Bound stdout and stderr to prevent memory exhaustion
             stdout = (stdout or "")[:self._MAX_STDOUT]
             stderr = (stderr or "")[:self._MAX_STDERR]
 
             # Parse events — Claude typically returns plain text, not structured events
             events: tuple[ExecutionEvent, ...] = ()
+            # Include diagnostics in result
+            diagnostics = tuple(diagnostics)
 
             return ProviderRawExecution(
                 provider_id=_PROVIDER_ID,
@@ -421,9 +482,9 @@ class ClaudeCodeAdapter:
                 stderr=stderr,
                 events=events,
                 artifacts=(),
-                diagnostics=(),
+                diagnostics=diagnostics,
                 provider_version=None,
-                session_id=provider_session_id,
+                session_id=provider_session_id or cli_session_uuid,
                 process_id=process_id,
                 launcher_process_id=launcher_process_id,
                 child_process_id=child_process_id,
@@ -452,7 +513,7 @@ class ClaudeCodeAdapter:
                 artifacts=(),
                 diagnostics=(),
                 provider_version=None,
-                session_id=provider_session_id,
+                session_id=provider_session_id or cli_session_uuid,
                 process_id=process_id,
                 launcher_process_id=launcher_process_id,
                 child_process_id=child_process_id,
@@ -552,18 +613,31 @@ class ClaudeCodeAdapter:
                             authorization_evidence: tuple[str, ...] = (),
                             ipc_socket_path: Path | None = None,
                             ipc_capability: str | None = None) -> Path:
-        """Install Diamond policy hook settings into a per-agent Claude config dir.
+        """Install Diamond policy hook settings into an attempt-isolated settings file.
 
         Writes settings.json with PreToolUse and PostToolUse hooks that invoke
         the Diamond policy classifier.  Does not modify the user's global settings.
+        When attempt_id is provided, writes to:
+            <config_dir>/attempts/<attempt_id>/settings.json
+        otherwise writes to:
+            <config_dir>/settings.json
         """
         if not isinstance(config_dir, Path):
             raise ValidationError("config_dir must be a pathlib.Path")
         if ".." in config_dir.parts:
             raise ValidationError("config_dir must not contain traversal components")
 
-        config_dir.mkdir(parents=True, exist_ok=True)
-        settings_path = config_dir / "settings.json"
+        if attempt_id is not None:
+            if not isinstance(attempt_id, str) or not attempt_id.strip():
+                raise ValidationError("attempt_id must be a non-empty string")
+            if "/" in attempt_id or "\\" in attempt_id or ".." in attempt_id:
+                raise ValidationError("attempt_id must not contain path traversal characters")
+            target_dir = config_dir / "attempts" / attempt_id
+        else:
+            target_dir = config_dir
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        settings_path = target_dir / "settings.json"
 
         hook_script = Path(__file__).parent / "policy_hook.py"
 
@@ -603,7 +677,7 @@ class ClaudeCodeAdapter:
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": f"python3 {hook_script} pre-tool-use",
+                                "command": f"{sys.executable} {hook_script} pre-tool-use",
                                 "timeout": 15000,
                                 "onFailure": "block",
                             }
@@ -616,7 +690,7 @@ class ClaudeCodeAdapter:
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": f"python3 {hook_script} post-tool-use",
+                                "command": f"{sys.executable} {hook_script} post-tool-use",
                                 "timeout": 5000,
                                 "onFailure": "continue",
                             }
@@ -720,6 +794,8 @@ class ClaudeCodeAdapter:
             raise ValidationError(
                 f"provider session id {decoded_session_id!r} does not match expected {expected!r}"
             )
+        from .claude_session import validate_provider_session_id
+        validate_provider_session_id(decoded_session_id)
         return decoded_session_id
 
     @staticmethod

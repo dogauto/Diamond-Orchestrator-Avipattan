@@ -10,6 +10,9 @@ from .dispatch import DispatchClaim, acquire_start, reserve
 from .capability_store import CapabilityBindingStoreMixin
 from .policy_binding_store import PolicyIPCStoreMixin
 from .approval_store import ApprovalStoreMixin
+from .directory_store import UniversalDirectoryStoreMixin
+from .guardians_store import GuardiansStoreMixin
+from .paradox_store import ParadoxStoreMixin
 from .domain import FOUNDATION_STATES, LedgerEvent, TaskSnapshot, TaskSpec, TaskStatus
 from .execution_store import ExecutionStateStoreMixin
 from .provider_store import ProviderMetadataStoreMixin
@@ -28,7 +31,8 @@ from .validation import (bounded_int, canonical_json, command_id as validate_com
 
 
 class EventStore(CapabilityBindingStoreMixin, ProviderMetadataStoreMixin, ExecutionStateStoreMixin,
-                 AgentRuntimeStoreMixin, AgentMessagingStoreMixin, PolicyIPCStoreMixin, ApprovalStoreMixin):
+                 AgentRuntimeStoreMixin, AgentMessagingStoreMixin, PolicyIPCStoreMixin, ApprovalStoreMixin,
+                 UniversalDirectoryStoreMixin, ParadoxStoreMixin, GuardiansStoreMixin):
     def __init__(self, database: Path, busy_timeout_ms: int = 5000) -> None:
         if not isinstance(database, Path) or not database.is_absolute():
             raise ValidationError("database must be an absolute pathlib.Path")
