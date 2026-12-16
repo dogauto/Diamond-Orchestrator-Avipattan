@@ -6,6 +6,7 @@ from .delivery_contracts import DeliverySnapshot, ROLES, requirements
 from .domain import Role, TaskStatus
 from .errors import ExecutionGuardError, ValidationError
 from .evidence import AttemptStatus, EvidenceRecord, digest_text
+from .paradox import EvidenceClass, EvidencePolarity, EpistemicEvidence, EpistemicState, assess_evidence
 from .store import EventStore
 from .validation import bounded_int, canonical_json, command_id, exact_keys, parse_canonical_json, text
 
@@ -142,10 +143,12 @@ def resolutions(snapshot: DeliverySnapshot, value: object) -> None:
 def gate(ledger: EventStore, snapshot: DeliverySnapshot, role: Role, provider_id: str, tests_id: str) -> dict[str, Any]:
     response, session = provider_response(ledger, snapshot, role, provider_id)
     checked = verified_tests(ledger, snapshot, role, tests_id)
+    provider_record = evidence(ledger, provider_id)
+    tests_record = evidence(ledger, tests_id)
     found = []
     if role is not Role.INTEGRATOR:
         exact_keys(response, {"candidate_digest", "evidence_digest", "verdict", "checked_requirements", "findings", "resolutions", "summary"}, "acceptance response")
-        if response["candidate_digest"] != digest_text(snapshot.manifest_json) or response["evidence_digest"] != evidence(ledger, tests_id).digest_sha256:
+        if response["candidate_digest"] != digest_text(snapshot.manifest_json) or response["evidence_digest"] != tests_record.digest_sha256:
             raise ValidationError("approval cites a stale candidate or forged test evidence")
         if response["verdict"] not in {"PASS", "REJECT"} or type(response["checked_requirements"]) is not list:
             raise ValidationError("approval verdict or checked requirements are invalid")
@@ -155,7 +158,36 @@ def gate(ledger: EventStore, snapshot: DeliverySnapshot, role: Role, provider_id
         found = findings(snapshot, response["findings"])
         if response["verdict"] == "PASS":
             resolutions(snapshot, response["resolutions"])
-    passed = checked["passed"] and not any(item["severity"] == "blocking" for item in found)
+    candidate_digest = digest_text(snapshot.manifest_json)
+    test_polarity = EvidencePolarity.SUPPORT if checked["passed"] else EvidencePolarity.REFUTE
+    proposition_id = f"delivery:{snapshot.spec.delivery_id}:revision:{snapshot.revision}:stage:{role.value}:ready"
+    assertions = []
+    if role is not Role.INTEGRATOR:
+        assertions.append(EpistemicEvidence(
+            evidence_id=f"provider:{provider_record.evidence_id}",
+            proposition_id=proposition_id,
+            candidate_digest=candidate_digest,
+            polarity=EvidencePolarity.SUPPORT if response["verdict"] == "PASS" else EvidencePolarity.REFUTE,
+            evidence_class=EvidenceClass.REPORT, source_id=session,
+            acquisition_root=provider_record.evidence_id, payload_digest=provider_record.digest_sha256,
+            observed_at=provider_record.created_at, provenance_valid=True,
+        ))
+    assertions.append(EpistemicEvidence(
+        evidence_id=f"tests:{tests_record.evidence_id}",
+        proposition_id=proposition_id,
+        candidate_digest=candidate_digest, polarity=test_polarity,
+        evidence_class=EvidenceClass.VERIFICATION, source_id="diamond-controller-test-runner",
+        acquisition_root=tests_record.evidence_id, payload_digest=tests_record.digest_sha256,
+        observed_at=tests_record.created_at, provenance_valid=True,
+    ))
+    assertions = tuple(assertions)
+    assessment = assess_evidence(
+        proposition_id, candidate_digest, assertions,
+        max(provider_record.created_at, tests_record.created_at),
+    )
+    passed = (checked["passed"] and assessment.current_state is EpistemicState.SUPPORTED
+              and assessment.verified_state is EpistemicState.SUPPORTED
+              and not any(item["severity"] == "blocking" for item in found))
     passed = passed and (role is Role.INTEGRATOR or response["verdict"] == "PASS")
     if not checked["passed"]:
         requirement_id = next(iter(requirements(snapshot.spec.requirements_json, snapshot.spec.tests)))
@@ -163,6 +195,7 @@ def gate(ledger: EventStore, snapshot: DeliverySnapshot, role: Role, provider_id
                       "severity": "blocking", "relative_path": snapshot.spec.work_spec().owned_paths[0], "line": 1,
                       "description": "Controller-run required tests failed; provider approval cannot override executable results."})
     return {"role": role.value, "provider": snapshot.spec.provider(role).value, "session_id": session,
-            "attempt_id": snapshot.active_attempt_id, "candidate_digest": digest_text(snapshot.manifest_json),
+            "attempt_id": snapshot.active_attempt_id, "candidate_digest": candidate_digest,
             "provider_evidence_id": provider_id, "tests_evidence_id": tests_id, "response": response,
-            "findings": found, "passed": passed}
+            "epistemic_assertions": [item.to_dict() for item in assertions],
+            "epistemic_assessment": assessment.to_dict(), "findings": found, "passed": passed}

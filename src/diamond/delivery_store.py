@@ -11,7 +11,7 @@ from .evidence import EvidenceRecord, digest_text, redact_text, safe_excerpt
 from .integration import capture_components, integration_response
 from .store import EventStore
 from .test_inputs import capture_test_inputs, verify_test_inputs
-from .validation import bounded_int, canonical_json, command_id, parse_canonical_json, task_id, utc_now
+from .validation import bounded_int, canonical_json, command_id, parse_canonical_json, task_id, text, utc_now
 from .workspace import Publication, PublicationRollbackError, workspace_manifest
 
 
@@ -206,6 +206,154 @@ class DeliveryStore:
             self.ledger._insert_evidence(connection, record, f"{key}:evidence", canonical_json(record.to_dict()))
             return self._commit(connection, expected, "FINISHED", {"report": report, "gate_evidence_id": record.evidence_id},
                                 expected.spec.delivery_id, key, encoded)
+
+    def _discriminating_test_operation(self, current: DeliverySnapshot, role: Role,
+                                       test_name: str, rationale: str) -> tuple[dict, object]:
+        text(test_name, "discriminating test name", 128)
+        text(rationale, "discriminating experiment rationale", 2048)
+        if role not in ROLES or role is Role.INTEGRATOR:
+            raise ValidationError("discriminating test requires a rejected QA, reviewer, or release stage")
+        if current.status is not DeliveryStatus.REJECTED:
+            raise ValidationError("discriminating test requires a rejected delivery")
+        reports = parse_canonical_json(current.reports_json)
+        report = reports.get(role.value)
+        if type(report) is not dict or report.get("passed") is not False:
+            raise ValidationError("requested stage has no retained rejected gate report")
+        assessment = report.get("epistemic_assessment")
+        if (type(assessment) is not dict or assessment.get("current_state") != "CONTRADICTED"
+                or assessment.get("reported_state") != "CONTRADICTED"
+                or assessment.get("candidate_digest") != digest_text(current.manifest_json)
+                or report.get("candidate_digest") != digest_text(current.manifest_json)):
+            raise ValidationError("discriminating test requires a candidate-bound contradiction")
+
+        test = next((item for item in current.spec.tests if item.name == test_name), None)
+        if test is None:
+            raise ValidationError("discriminating test must name an existing declared test")
+        test_record = evidence(self.ledger, report["tests_evidence_id"])
+        test_payload = parse_canonical_json(test_record.payload_json)
+        if (test_record.kind != "required_tests" or test_payload.get("candidate_digest") != assessment["candidate_digest"]
+                or test_payload.get("passed") is not False):
+            raise ValidationError("discriminating test evidence is stale or has no failed aggregate result")
+        failed = next((item for item in test_payload.get("tests", [])
+                       if type(item) is dict and item.get("name") == test_name
+                       and item.get("argv") == list(test.argv) and item.get("passed") is False), None)
+        if failed is None:
+            raise ValidationError("selected test did not produce the retained failing observation")
+        if current.active_task_id is None or current.active_attempt_id is None:
+            raise ExecutionGuardError("rejected delivery has no task and attempt identity for an approval request")
+        prior_experiment = next((item for item in self.ledger.evidence(current.active_task_id)
+                                 if item.attempt_id == current.active_attempt_id
+                                 and item.kind == "paradox_experiment_authorization"
+                                 and parse_canonical_json(item.payload_json).get("delivery_id") == current.spec.delivery_id
+                                 and parse_canonical_json(item.payload_json).get("stage") == role.value), None)
+        if prior_experiment is not None:
+            raise ConflictError("this rejected stage already used its bounded discriminating experiment; escalate or create a new candidate")
+
+        operation = {
+            "schema_version": 1,
+            "kind": "diamond.discriminating_test",
+            "delivery_id": current.spec.delivery_id,
+            "delivery_revision": current.revision,
+            "stage": role.value,
+            "task_id": current.active_task_id,
+            "attempt_id": current.active_attempt_id,
+            "candidate_digest": assessment["candidate_digest"],
+            "assessment_digest": assessment["evidence_digest"],
+            "proposition_id": assessment["proposition_id"],
+            "support_evidence_ids": assessment["support_evidence_ids"],
+            "refutation_evidence_ids": assessment["refutation_evidence_ids"],
+            "provider_evidence_id": report["provider_evidence_id"],
+            "tests_evidence_id": report["tests_evidence_id"],
+            "test_name": test.name,
+            "test_argv": list(test.argv),
+            "test_input_digest": digest_text(current.test_inputs_json),
+            "rationale": rationale,
+        }
+        return operation, test
+
+    def request_discriminating_test_approval(self, delivery_id: str, expected_revision: int,
+                                             role: Role, test_name: str, rationale: str,
+                                             request_command_id: str) -> dict:
+        """Request human approval to rerun one declared test for a retained contradiction.
+
+        This only creates a pending request in the existing approval ledger. It
+        does not run the test, change delivery state, or grant execution authority.
+        """
+        task_id(delivery_id)
+        bounded_int(expected_revision, "expected delivery revision", 1, 2**31 - 1)
+        command_id(request_command_id)
+        current = self.replay(delivery_id)
+        if current.revision != expected_revision or current.status is not DeliveryStatus.REJECTED:
+            raise ConflictError("discriminating test request requires the current rejected delivery revision")
+        operation, test = self._discriminating_test_operation(current, role, test_name, rationale)
+        reason = (f"Rerun declared test {test.name!r} against candidate {operation['candidate_digest']} "
+                  f"to investigate contradictory evidence {operation['assessment_digest']}. "
+                  f"Rationale: {rationale}")
+        return self.ledger.create_approval_request(
+            agent_id="controller:paradox", task_id=current.active_task_id,
+            attempt_id=current.active_attempt_id, execution_id=delivery_id,
+            tool_name="paradox.discriminating_test", tool_input=operation,
+            requested_permissions=["run_declared_delivery_test"], policy_reason=reason,
+            command_id=request_command_id, expires_after_seconds=1800,
+        )
+
+    def consume_discriminating_test_approval(self, delivery_id: str, expected_revision: int,
+                                             approval_id: str, consume_command_id: str) -> dict:
+        """Consume an approved, exact operation once; the caller still runs the test under Controller."""
+        task_id(delivery_id)
+        bounded_int(expected_revision, "expected delivery revision", 1, 2**31 - 1)
+        command_id(consume_command_id)
+        approval = self.ledger.get_approval(approval_id)
+        if (approval is None or approval.get("approval_status") != "APPROVED"
+                or approval.get("tool_name") != "paradox.discriminating_test"
+                or approval.get("requested_permissions") != ["run_declared_delivery_test"]
+                or approval.get("agent_id") != "controller:paradox"):
+            raise ExecutionGuardError("discriminating experiment lacks a current exact human approval")
+        operation = approval.get("request", {}).get("tool_input")
+        if type(operation) is not dict or operation.get("delivery_id") != delivery_id:
+            raise ValidationError("approval operation does not belong to this delivery")
+        current = self.replay(delivery_id)
+        if current.revision != expected_revision or current.revision != operation.get("delivery_revision"):
+            raise ConflictError("approved experiment is bound to a stale delivery revision")
+        role = next((item for item in ROLES if item.value == operation.get("stage")), None)
+        expected_operation, _ = self._discriminating_test_operation(
+            current, role, operation.get("test_name"), operation.get("rationale"))
+        if canonical_json(operation) != canonical_json(expected_operation):
+            raise ValidationError("approved experiment no longer matches its exact evidence and test")
+        if (approval.get("task_id") != operation["task_id"]
+                or approval.get("attempt_id") != operation["attempt_id"]
+                or approval.get("execution_id") != delivery_id):
+            raise ValidationError("approval task, attempt, or delivery binding does not match")
+        decision_evidence = approval.get("decision_evidence")
+        if (not isinstance(approval.get("approver_identity"), str)
+                or not approval["approver_identity"].startswith("human:")
+                or type(decision_evidence) is not dict
+                or type(decision_evidence.get("presence_token")) is not str
+                or not decision_evidence["presence_token"]):
+            raise ExecutionGuardError("approval is missing the human-presence decision record")
+        authorization = {
+            "schema_version": 1,
+            "delivery_id": delivery_id,
+            "delivery_revision": current.revision,
+            "stage": operation["stage"],
+            "approval_id": approval_id,
+            "operation_digest": digest_text(canonical_json(operation)),
+            "candidate_digest": operation["candidate_digest"],
+            "assessment_digest": operation["assessment_digest"],
+            "test_name": operation["test_name"],
+        }
+        authorization_json = canonical_json(authorization)
+        authorization_record = EvidenceRecord(
+            uuid4().hex, current.active_attempt_id, "paradox_experiment_authorization",
+            utc_now(), authorization_json, digest_text(authorization_json),
+        )
+        if not self.ledger.consume_exact_approval(
+                approval_id, "paradox.discriminating_test", operation,
+                ["run_declared_delivery_test"], consume_command_id,
+                evidence_record=authorization_record,
+                evidence_command_id=f"paradox:experiment-authorized:{approval_id}"):
+            raise ExecutionGuardError("discriminating experiment approval is expired, changed, or already consumed")
+        return operation
 
     def invalidate(self, expected: DeliverySnapshot, reason: str, *, stale: bool = False) -> DeliverySnapshot:
         kind = "STALE" if stale and expected.status not in RUNNING else "BLOCKED"

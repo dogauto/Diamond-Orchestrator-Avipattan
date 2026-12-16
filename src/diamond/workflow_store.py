@@ -5,6 +5,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from .errors import CommandConflictError, ConflictError, ExecutionGuardError, NotFoundError, StorageError, ValidationError
 from .evidence import digest_text, redact_text
+from .paradox import EpistemicEvidence, EpistemicState, assess_evidence
 from .store import EventStore
 from .packets import ArtifactRef, _digest
 from .validation import bounded_int, canonical_json, command_id as validate_command_id, parse_canonical_json, task_id, utc_now
@@ -91,6 +92,158 @@ class WorkflowStore:
             raise StorageError("workflow projection differs from its snapshot")
         return snapshot
 
+    def _verify_finished_evidence(self, connection: sqlite3.Connection, current: WorkflowSnapshot,
+                                  payload: dict[str, object]) -> None:
+        """Bind a FINISHED event to persisted provider, test, and epistemic evidence."""
+        if current.active_attempt_id is None or current.active_task_id is None:
+            raise StorageError("finished workflow has no active task/attempt evidence scope")
+        attempt_row = connection.execute("SELECT * FROM attempts WHERE attempt_id=?",
+                                         (current.active_attempt_id,)).fetchone()
+        if attempt_row is None:
+            raise StorageError("finished workflow attempt is missing")
+        attempt = self.ledger._decode_attempt(attempt_row)
+        if (attempt.task_id != current.active_task_id or attempt.status.value != "SUCCEEDED"
+                or attempt.returncode != 0):
+            raise StorageError("finished workflow provider attempt is not a successful scoped attempt")
+        from .integration import _author
+        _, attempt_records = _author(self.ledger, current,
+            {"task_id": current.active_task_id, "attempt_id": attempt.attempt_id}, attempt.role)
+
+        candidate_digest = digest_text(payload["manifest_json"])
+        if "verification_evidence_id" in payload:
+            verification_id = payload["verification_evidence_id"]
+            if type(verification_id) is not str:
+                raise StorageError("workflow verification evidence ID is malformed")
+            verification_row = connection.execute(
+                "SELECT * FROM attempt_evidence WHERE evidence_id=?", (verification_id,)).fetchone()
+        else:
+            candidates = connection.execute(
+                "SELECT * FROM attempt_evidence WHERE attempt_id=? AND kind='workflow_verification'",
+                (attempt.attempt_id,),
+            ).fetchall()
+            candidates = [row for row in candidates
+                          if parse_canonical_json(row["payload_json"]).get("candidate_digest") == candidate_digest]
+            verification_row = candidates[0] if len(candidates) == 1 else None
+        if verification_row is None:
+            raise StorageError("finished workflow has no candidate-bound workflow_verification receipt")
+        verification = self.ledger._decode_evidence(verification_row)
+        if verification.attempt_id != attempt.attempt_id or verification.kind != "workflow_verification":
+            raise StorageError("workflow_verification is bound to the wrong attempt")
+        verification_payload = parse_canonical_json(verification.payload_json)
+        if (verification_payload.get("candidate_digest") != candidate_digest
+                or verification_payload.get("passed") is not payload.get("passed")
+                or verification_payload.get("failure_packet") != payload.get("failure")):
+            raise StorageError("FINISHED event differs from its immutable workflow_verification receipt")
+
+
+        def linked_evidence(identifier: object, kind: str) -> EvidenceRecord:
+            if type(identifier) is not str:
+                raise StorageError(f"workflow verification is missing {kind} evidence ID")
+            row = connection.execute("SELECT * FROM attempt_evidence WHERE evidence_id=?", (identifier,)).fetchone()
+            if row is None:
+                raise StorageError(f"workflow {kind} evidence is missing")
+            item = self.ledger._decode_evidence(row)
+            if item.attempt_id != attempt.attempt_id or item.kind != kind:
+                raise StorageError(f"workflow {kind} evidence is bound to the wrong attempt")
+            return item
+
+        provider_id = verification_payload.get("provider_evidence_id")
+        provider_records = [item for item in attempt_records if item.kind == "provider_result"]
+        if len(provider_records) != 1:
+            raise StorageError("workflow provider result is missing or ambiguous")
+        provider_record = provider_records[0]
+        if provider_id is None:
+            provider_id = provider_record.evidence_id
+        elif provider_id != provider_record.evidence_id:
+            raise StorageError("workflow verification cites a different provider result")
+
+        tests_id = verification_payload.get("tests_evidence_id")
+        if tests_id is None:
+            test_rows = connection.execute(
+                "SELECT * FROM attempt_evidence WHERE attempt_id=? AND kind='required_tests'",
+                (attempt.attempt_id,),
+            ).fetchall()
+            test_rows = [row for row in test_rows
+                         if parse_canonical_json(row["payload_json"]).get("candidate_digest") == candidate_digest
+                         and digest_text(row["payload_json"]) == verification_payload.get("tests_digest")]
+            if len(test_rows) != 1:
+                raise StorageError("workflow required_tests evidence is missing or ambiguous")
+            tests_id = test_rows[0]["evidence_id"]
+        tests_record = linked_evidence(tests_id, "required_tests")
+        if digest_text(tests_record.payload_json) != verification_payload.get("tests_digest"):
+            raise StorageError("workflow tests digest does not match its persisted required_tests receipt")
+        tests_payload = parse_canonical_json(tests_record.payload_json)
+        if (tests_payload.get("candidate_digest") != candidate_digest
+                or type(tests_payload.get("passed")) is not bool
+                or type(tests_payload.get("tests")) is not list
+                or len(tests_payload["tests"]) != len(current.spec.tests)):
+            raise StorageError("workflow required_tests receipt is malformed or candidate-stale")
+
+        rows = connection.execute(
+            "SELECT kind,payload_json FROM attempt_evidence WHERE attempt_id=? AND kind IN ('test_launch_intent','test_result')",
+            (attempt.attempt_id,),
+        ).fetchall()
+        launches = {row["payload_json"] for row in rows if row["kind"] == "test_launch_intent"}
+        results = {row["payload_json"] for row in rows if row["kind"] == "test_result"}
+        all_passed = True
+        for test, outcome in zip(current.spec.tests, tests_payload["tests"]):
+            if (type(outcome) is not dict or outcome.get("name") != test.name
+                    or outcome.get("argv") != list(test.argv)
+                    or outcome.get("cleanup_complete") is not True
+                    or type(outcome.get("returncode")) is not int
+                    or outcome.get("execution_status") not in {"succeeded", "nonzero"}
+                    or type(outcome.get("passed")) is not bool):
+                raise StorageError("workflow test outcome is incomplete or differs from the declared command")
+            passed = outcome["execution_status"] == "succeeded" and outcome["returncode"] == 0
+            if outcome["passed"] is not passed:
+                raise StorageError("workflow test pass flag contradicts its process exit")
+            all_passed = all_passed and passed
+            phase = tests_payload.get("phase")
+            result_json = canonical_json({"candidate_digest": candidate_digest, "phase": phase, "outcome": outcome})
+            if result_json not in results:
+                raise StorageError("workflow aggregate test has no matching persisted test_result evidence")
+            if not any(parse_canonical_json(value).get("phase") == phase
+                       and parse_canonical_json(value).get("candidate_digest") == candidate_digest
+                       and parse_canonical_json(value).get("test") == test.to_dict()
+                       and parse_canonical_json(value).get("started_at") == outcome["started_at"]
+                       for value in launches):
+                raise StorageError("workflow aggregate test has no matching persisted test_launch_intent")
+        if tests_payload["passed"] is not all_passed:
+            raise StorageError("workflow required_tests aggregate contradicts its test outcomes")
+
+        missing = [path for path in current.spec.owned_paths if path not in parse_canonical_json(payload["manifest_json"])]
+        if verification_payload.get("missing_artifacts") != missing:
+            raise StorageError("workflow verification missing-artifact list differs from its candidate")
+        if type(verification_payload.get("artifacts")) is not list:
+            raise StorageError("workflow verification artifact list is malformed")
+        manifest = parse_canonical_json(payload["manifest_json"])
+        for artifact in verification_payload["artifacts"]:
+            if (type(artifact) is not dict or artifact.get("relative_path") not in manifest
+                    or artifact.get("digest_sha256") != manifest[artifact["relative_path"]].get("sha256")):
+                raise StorageError("workflow artifact evidence differs from the candidate manifest")
+
+        assessment_data = verification_payload.get("epistemic_assessment")
+        assertion_data = verification_payload.get("epistemic_assertions")
+        if assessment_data is not None or assertion_data is not None:
+            if type(assessment_data) is not dict or type(assertion_data) is not list:
+                raise StorageError("workflow epistemic verification payload is malformed")
+            from .paradox import EpistemicEvidence, assess_evidence
+            assertions = tuple(EpistemicEvidence.from_dict(item) for item in assertion_data)
+            replayed = assess_evidence(assessment_data["proposition_id"], candidate_digest, assertions,
+                                       assessment_data["evaluated_at"])
+            if replayed.to_dict() != assessment_data:
+                raise StorageError("workflow epistemic assessment does not replay from its evidence")
+            if (not assertions or assertions[0].acquisition_root != tests_record.evidence_id
+                    or assertions[0].payload_digest != tests_record.digest_sha256):
+                raise StorageError("workflow epistemic assertion does not reference its test receipt")
+            assessment_passed = (replayed.current_state is EpistemicState.SUPPORTED
+                                 and replayed.verified_state is EpistemicState.SUPPORTED)
+        else:
+            assessment_passed = tests_payload["passed"]
+        expected_passed = (tests_payload["passed"] and assessment_passed and not missing)
+        if verification_payload["passed"] is not expected_passed:
+            raise StorageError("workflow verification outcome does not follow its persisted tests and artifacts")
+
     def _commit(self, connection: sqlite3.Connection, current: WorkflowSnapshot | None, workflow_id: str, event_type: str,
                 payload: dict[str, object], command_id: str, request: str) -> WorkflowSnapshot:
         value = canonical_json(payload)
@@ -149,6 +302,10 @@ class WorkflowStore:
                 if worker_occupancy(connection)[0] >= current.spec.max_workers:
                     raise ConflictError("workflow worker capacity is occupied")
                 protect_owned_paths(connection, tuple(Path(current.spec.workspace_root) / path for path in current.spec.owned_paths))
+            if event_type == "FINISHED":
+                if current is None:
+                    raise NotFoundError(f"workflow {workflow_id} does not exist")
+                self._verify_finished_evidence(connection, current, payload)
             return self._commit(connection, current, workflow_id, event_type, payload, command_id, request)
 
     def create(self, spec: WorkflowSpec, command_id: str) -> WorkflowSnapshot:
@@ -232,7 +389,12 @@ class WorkflowStore:
                 for index, row in enumerate(connection.execute("SELECT * FROM workflow_events WHERE workflow_id=? ORDER BY revision", (workflow_id,)), 1):
                     if row["revision"] != index:
                         raise StorageError("workflow event history contains a revision gap")
-                    current = reduce_event(current, row["event_type"], parse_canonical_json(row["payload_json"]), row["timestamp"])
+                    payload = parse_canonical_json(row["payload_json"])
+                    if row["event_type"] == "FINISHED":
+                        if current is None or type(payload) is not dict:
+                            raise StorageError("FINISHED event has no current workflow evidence scope")
+                        self._verify_finished_evidence(connection, current, payload)
+                    current = reduce_event(current, row["event_type"], payload, row["timestamp"])
             except (ValidationError, TypeError, ValueError, KeyError) as exc:
                 raise StorageError("workflow replay has an invalid event") from exc
             if current is None or current != self._read(connection, workflow_id):

@@ -67,6 +67,69 @@ report smoke.
 Omnirush print text is known from supplied observations; JSON is unverified.
 Do not assume a JSON mode or pretend all hosts share a response protocol.
 
+#### Universal CLI Adapter Engine
+
+**DIAMOND-CLI-ADAPTER-001 · BACKLOG · Added 2026-12-16**
+
+**Goal.** Given a CLI the operator names, Diamond learns its supported operations,
+designs and generates a reusable adapter module or script, tests it in isolation,
+and reports exactly which capabilities passed. Start with AI coding CLIs. Extend
+the same workflow to local model runners, developer tools, cloud CLIs and creative
+tools such as FFmpeg. Treat utilities as tools with typed operations and inputs.
+Qualify interactive and persistent sessions separately from one-shot execution.
+
+**Orchestrator handoff.** When this item is selected, dispatch the first slice
+below to a Builder and assign an independent Reviewer. Record the tested revision,
+adapter digest, CLI identity and version, sanitized test evidence and unsupported
+operations. Track results in [project status](../progress/STATUS.md).
+
+**First Builder slice — learn one unfamiliar CLI offline**
+
+1. Provide a synthetic CLI with version and help output, a one-shot command, and
+   text or JSON results. Give Diamond the executable name and permitted probe
+   inputs. Keep the expected answers in independent test fixtures.
+2. Use bounded discovery and treat help and documentation as untrusted data.
+   Generate a versioned capability manifest, an adapter using typed argument
+   lists, an output parser and repeatable tests. Prefer a constrained recipe
+   interpreted by a reviewed runner. Isolate generated code during qualification.
+3. Run the candidate against the fixture in a disposable workspace. Report
+   verified, unsupported and unknown capabilities separately. Leave the candidate
+   disabled pending review and explicit Controller authorization.
+
+**First-slice acceptance**
+
+- [ ] The same generator handles two incompatible synthetic command syntaxes
+  without provider-specific edits to the Controller. A clean reload reproduces
+  the verified invocation and normalized output for each.
+- [ ] Missing executables, malformed output, nonzero exits, timeouts, cancellation
+  and output overflow produce distinct recorded results. Arguments with spaces
+  and shell characters stay literal. A help string cannot trigger a command.
+- [ ] A version, executable or adapter change invalidates the prior qualification.
+  A failed repair stops at the configured correction limit and retains evidence.
+- [ ] An unapproved adapter receives zero real tasks. Tests use synthetic tools,
+  exercise the existing gateway and verify replay without duplicate execution.
+
+**Integration and rollout**
+
+- Reuse `DiscoveryEngine`, `CapabilityManifest`, `ProviderAdapter`,
+  `ProviderRegistry`, `ProviderRouter`, `ProviderExecutionGateway`, the supervisor
+  and the existing Controller and EventStore. Start from
+  [the adapter contract](../../src/diamond/provider_execution.py),
+  [discovery](../../src/diamond/provider_discovery.py) and
+  [generic execution tests](../../tests/test_generic_execution.py).
+- Proposed responsibilities are discovery and inspection, adapter design and
+  generation, independent validation, bounded repair and a versioned catalog.
+  Extend existing modules where they already own a responsibility.
+- Proposed operator commands are `diamond cli discover`, `learn <name>`,
+  `test <name>`, `enable <name>`, `list` and `repair <name>` under `diamond cli`.
+- For live rollout, reconcile the fixed provider configuration and the
+  FreeLLMAPI / Claude Code restriction in
+  [orchestration](../../src/diamond/orchestration.py) with
+  [capability-aware routing](DYNAMIC_AGENTS_PLAN.md). Preserve legacy packet
+  replay and require explicit authorization for each enabled adapter. Verify
+  one new real CLI through the normal task path in an operator-initiated,
+  isolated smoke test before expanding coverage.
+
 ### 4. Roles, skills, and context
 
 **Status:** `ADVISORY_CATALOG_AND_PACKET_BINDING_PASS`; host capability and live routing evidence remain.

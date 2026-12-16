@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from pathlib import PurePosixPath
+from typing import Callable, Protocol
 
 
 @dataclass(frozen=True)
@@ -29,8 +30,27 @@ def _is_narrower(child: GuardianScope, parent: GuardianScope) -> tuple[bool, str
         return False, "parent mismatch"
     if child.depth != parent.depth + 1:
         return False, "depth not one higher than parent"
+    if child.network_access not in NETWORK_ORDER or parent.network_access not in NETWORK_ORDER:
+        return False, "unknown network access scope"
+    if child.execution_policy not in POLICY_ORDER or parent.execution_policy not in POLICY_ORDER:
+        return False, "unknown execution policy scope"
+
+    def canonical_scope_path(value: str) -> PurePosixPath | None:
+        """Normalize a logical POSIX scope path; filesystem symlinks are checked at execution."""
+        if not isinstance(value, str) or not value or "\x00" in value or "\\" in value:
+            return None
+        path = PurePosixPath(value)
+        if ".." in path.parts:
+            return None
+        return path
+
+    parent_paths = tuple(canonical_scope_path(path) for path in parent.owned_paths)
+    if any(path is None for path in parent_paths):
+        return False, "invalid parent path scope"
     for path in child.owned_paths:
-        if not any(parent_path in path or path.startswith(parent_path) for parent_path in parent.owned_paths):
+        child_path = canonical_scope_path(path)
+        if child_path is None or not any(child_path.is_relative_to(parent_path)
+                                         for parent_path in parent_paths if parent_path is not None):
             return False, f"path outside parent bounds: {path}"
     child_net = NETWORK_ORDER.get(child.network_access, -1)
     parent_net = NETWORK_ORDER.get(parent.network_access, -1)
@@ -64,8 +84,9 @@ class FractalGuardian(Protocol):
 
 
 class InMemoryFractalGuardian:
-    def __init__(self, scope: GuardianScope) -> None:
+    def __init__(self, scope: GuardianScope, current_check: Callable[[str], bool] | None = None) -> None:
         self.scope = scope
+        self._current_check = current_check
         self._children: list[FractalGuardian] = []
         self._revoked = False
         self._reason: str | None = None
@@ -74,13 +95,25 @@ class InMemoryFractalGuardian:
         ok, msg = _is_narrower(child_scope, self.scope)
         if not ok:
             raise ValueError(f"privilege expansion denied: {msg}")
-        child = InMemoryFractalGuardian(child_scope)
+        check = None
+        if self._current_check is not None:
+            parent_id = self.scope.guardian_id
+            check = lambda _child_id: self._current_check(parent_id)
+        child = InMemoryFractalGuardian(child_scope, check)
         self._children.append(child)
         return child
 
     def authorize_tool(self, tool_name: str) -> bool:
         if self._revoked:
             return False
+        if self._current_check is not None:
+            try:
+                if not self._current_check(self.scope.guardian_id):
+                    self._revoked = True
+                    self._reason = "guardian is not active in the current store state"
+                    return False
+            except Exception:
+                return False
         return tool_name in self.scope.allowed_tools
 
     def cascade_revocation(self, reason: str) -> RevocationReport:

@@ -8,7 +8,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from diamond.cli import main
+from diamond.cli import main, parser
 from diamond.diagnostics import ProbeResult
 from diamond.domain import Provider
 from diamond.errors import ValidationError
@@ -17,6 +17,27 @@ from support import CONFIG_TEXT, ROOT, TASK_ID, ProjectCase
 
 
 class CliTests(ProjectCase):
+    def test_delivery_discriminating_experiment_cli_contract(self) -> None:
+        cli = parser()
+        request = cli.parse_args([
+            "delivery", "experiment", "request", TASK_ID, "--expected-revision", "7",
+            "--stage", "qa", "--test-name", "unit", "--rationale", "repeat failure",
+            "--command-id", "experiment-request",
+        ])
+        self.assertEqual((request.delivery_command, request.experiment_command, request.stage),
+                         ("experiment", "request", "qa"))
+        run = cli.parse_args([
+            "delivery", "experiment", "run", TASK_ID, "--expected-revision", "7",
+            "--approval-id", "a" * 32, "--command-id", "experiment-run",
+        ])
+        self.assertEqual((run.delivery_command, run.experiment_command, run.approval_id),
+                         ("experiment", "run", "a" * 32))
+
+    def test_task_lineage_cli_contract(self) -> None:
+        args = parser().parse_args(["task", "lineage", TASK_ID, "--rebuild", "--json"])
+        self.assertEqual((args.task_command, args.task_id, args.rebuild, args.json),
+                         ("lineage", TASK_ID, True, True))
+
     def test_deep_toml_cli_is_invalid_config_not_internal_error(self) -> None:
         source = "x=" + "{x=" * 1000 + "1" + "}" * 1000
         self.assertLess(len(source.encode("utf-8")), 4096)

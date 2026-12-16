@@ -72,6 +72,13 @@ def _controller_recovery_inspection(store: EventStore, reason: str) -> tuple:
             inspector = CrashRecoveryInspector(store, agent_id, task_id)
             consumed = inspector.inspect_consumed_approvals()
             for c in consumed:
+                # Guardian assignment approvals are consumed atomically with
+                # their receipt and are tracked by the scoped audit below;
+                # they never emit execution ALLOW events, so the
+                # execution-evidence inspector would misclassify every valid
+                # one as human_review.
+                if c.get("tool_name") == "guardian.assign":
+                    continue
                 rec = inspector.recommend_recovery(c["approval_id"])
                 findings.append({
                     "approval_id": c["approval_id"],
@@ -80,10 +87,67 @@ def _controller_recovery_inspection(store: EventStore, reason: str) -> tuple:
                     "recommendation": rec,
                     "execution_events": c.get("execution_events", []),
                 })
+        # D3.1: gather scoped-assignment candidates on the same read-only
+        # connection; classify them afterwards from live state only.
+        scoped_rows = conn.execute(
+            """SELECT DISTINCT a.attempt_id, a.task_id
+               FROM dispatch_claims c
+               JOIN attempts a ON a.attempt_id = c.attempt_id
+               WHERE json_extract(c.request_json, '$.guardian_approval_id') IS NOT NULL
+               UNION
+               SELECT e.attempt_id, t.task_id
+               FROM attempt_evidence e
+               JOIN attempts t ON t.attempt_id = e.attempt_id
+               WHERE e.kind = 'guardian_assignment'""").fetchall()
+    for srow in scoped_rows:
+        audit = store.audit_scoped_assignment(
+            srow["task_id"], srow["attempt_id"], recovery=True)
+        if not audit["consistent"]:
+            findings.append({
+                "approval_id": audit.get("approval_id"),
+                "agent_id": "controller",
+                "task_id": srow["task_id"],
+                "attempt_id": srow["attempt_id"],
+                "recommendation": "reconcile_scoped_assignment",
+                "human_review_required": True,
+                "reason": audit.get("reason"),
+                "execution_events": [],
+            })
+    with store._connection(write=False) as conn:
+        # Gap c: find orphan guardian.assign approvals (CONSUMED without a
+        # matching claim/receipt, including rows lacking an attempt row).
+        orphan_rows = conn.execute(
+            """SELECT DISTINCT c.approval_id, c.attempt_id, c.task_id
+               FROM agent_approval_state c
+               WHERE c.tool_name = 'guardian.assign'
+                 AND c.approval_status = 'CONSUMED'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM dispatch_claims dc
+                   WHERE dc.attempt_id = c.attempt_id
+                     AND json_extract(dc.request_json, '$.guardian_approval_id') IS NOT NULL
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM attempt_evidence e
+                   WHERE e.attempt_id = c.attempt_id
+                     AND e.kind = 'guardian_assignment'
+                 )""").fetchall()
+    for orow in orphan_rows:
+        findings.append({
+            "approval_id": orow["approval_id"],
+            "agent_id": "controller",
+            "task_id": orow["task_id"],
+            "attempt_id": orow["attempt_id"],
+            "recommendation": "reconcile_scoped_assignment",
+            "human_review_required": True,
+            "reason": "orphan guardian.assign approval with no claim or receipt",
+            "execution_events": [],
+        })
     if findings:
         with store._connection(write=True) as conn:
             for f in findings:
-                cmd_id = f"controller:recovery:{f['approval_id']}"
+                state_digest = digest_text(canonical_json(f))[:16]
+                key_id = f.get("approval_id") or f.get("attempt_id") or f["task_id"]
+                cmd_id = f"controller:recovery:{key_id}:{state_digest}"
                 try:
                     conn.execute(
                         """INSERT INTO agent_runtime_events
@@ -331,7 +395,8 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
                         continuation_session_id: str | None = None,
                         network_access: str = "full",
                         restrict_workspace_reads: bool = False,
-                        allow_provider_state_writes: bool = True) -> tuple[ExecutionAttempt, NormalizedResult,
+                        allow_provider_state_writes: bool = True,
+                        guardian_approval_id: str | None = None) -> tuple[ExecutionAttempt, NormalizedResult,
                                                                                   ExecutionResult, EvidenceRecord]:
     """Run one explicit invocation with launch intent and completion evidence in the ledger."""
     if not isinstance(store, EventStore) or not isinstance(packet, TaskPacket) or not isinstance(attempt, ExecutionAttempt):
@@ -390,43 +455,67 @@ async def run_persisted(store: EventStore, packet: TaskPacket, attempt: Executio
     if generic:
         assert provider_gateway is not None
         metadata = store.provider_metadata(packet.stable_provider_id)
-        accepted = store.accept_packet(packet, metadata, f"{command_prefix}:accept")
+        if guardian_approval_id is not None:
+            # Scoped launch: the accepted packet must already be authorized and
+            # persisted; no auto-accept or auto-register happens here.
+            accepted = store.verify_accepted_packet(packet, attempt.attempt_id)
+        else:
+            accepted = store.accept_packet(packet, metadata, f"{command_prefix}:accept")
         provider_gateway.validate_execution_binding(accepted.binding, metadata)
 
-    claim, intent = store.reserve_dispatch(packet, attempt, owner, f"{command_prefix}:claim", max_workers,
-                                           dependencies_satisfied=dependencies_satisfied)
+    claim, intent = store.reserve_dispatch(
+        packet, attempt, owner, f"{command_prefix}:claim", max_workers,
+        dependencies_satisfied=dependencies_satisfied,
+        guardian_approval_id=guardian_approval_id)
     if intent.status is not AttemptStatus.INTENDED:
         raise ConflictError("execution attempt already advanced; refusing blind relaunch")
-    if session_id is not None and hasattr(store, "register_attempt_session_binding"):
-        store.register_attempt_session_binding(intent.attempt_id, session_id, f"{command_prefix}:session-bind")
-    if generic:
-        assert provider_gateway is not None
-        assert accepted is not None and metadata is not None
-        accepted = store.verify_accepted_packet(packet, intent.attempt_id)
-        provider_gateway.validate_execution_binding(accepted.binding, metadata)
-        launch_payload = canonical_json({
-            "execution_path": "provider_gateway",
-            "provider_id": packet.stable_provider_id,
-            "adapter_id": packet.stable_adapter_id,
-            "correlation_id": intent.attempt_id,
-            "packet_digest": packet.packet_digest(),
-            "process_identity": None,
-        })
-    else:
-        assert invocation is not None
-        launch_payload = canonical_json({"argv": evidence_argv(invocation, secrets),
-            "argv_digest": digest_text(canonical_json(list(invocation.argv))), "cwd": str(cwd.resolve()),
-            "packet_digest": packet.packet_digest(), "host_write_enforced": True,
-            "provider_tools": list(packet.provider_tools) if packet.provider_tools is not None else None,
-            "attempt_id": intent.attempt_id, "provider": invocation.provider.value,
-            "requested_model": invocation.requested_model,
-            "permission_mode": invocation.permission_mode.value,
-            "provider_environment": _provider_environment_summary(environment),
-            "gateway_request_id": None})
-    store.record_evidence(EvidenceRecord(uuid4().hex, intent.attempt_id, "launch_intent", utc_now(),
-                                         launch_payload, digest_text(launch_payload)), f"{command_prefix}:launch")
-    packet.verify(registry, available_capabilities)
-    started = store.acquire_start(claim, f"{command_prefix}:start")
+    deferred_ipc_started = False
+    if (guardian_approval_id is not None and lifecycle is not None
+            and lifecycle.ipc_context is not None
+            and (agent_id is None or session_id is None or ipc_socket_path is None)):
+        from .orchestration import setup_deferred_attempt_runtime
+        (agent_id, session_id, agent_config_dir, ipc_socket_path,
+         ipc_capability, continuation_session_id) = setup_deferred_attempt_runtime(
+             store, packet, intent, lifecycle)
+        deferred_ipc_started = True
+    try:
+        if session_id is not None and hasattr(store, "register_attempt_session_binding"):
+            store.register_attempt_session_binding(intent.attempt_id, session_id, f"{command_prefix}:session-bind")
+        if generic:
+            assert provider_gateway is not None
+            assert accepted is not None and metadata is not None
+            accepted = store.verify_accepted_packet(packet, intent.attempt_id)
+            provider_gateway.validate_execution_binding(accepted.binding, metadata)
+            launch_payload = canonical_json({
+                "execution_path": "provider_gateway",
+                "provider_id": packet.stable_provider_id,
+                "adapter_id": packet.stable_adapter_id,
+                "correlation_id": intent.attempt_id,
+                "packet_digest": packet.packet_digest(),
+                "process_identity": None,
+            })
+        else:
+            assert invocation is not None
+            launch_payload = canonical_json({"argv": evidence_argv(invocation, secrets),
+                "argv_digest": digest_text(canonical_json(list(invocation.argv))), "cwd": str(cwd.resolve()),
+                "packet_digest": packet.packet_digest(), "host_write_enforced": True,
+                "provider_tools": list(packet.provider_tools) if packet.provider_tools is not None else None,
+                "attempt_id": intent.attempt_id, "provider": invocation.provider.value,
+                "requested_model": invocation.requested_model,
+                "permission_mode": invocation.permission_mode.value,
+                "provider_environment": _provider_environment_summary(environment),
+                "gateway_request_id": None})
+        store.record_evidence(EvidenceRecord(uuid4().hex, intent.attempt_id, "launch_intent", utc_now(),
+                                             launch_payload, digest_text(launch_payload)), f"{command_prefix}:launch")
+        packet.verify(registry, available_capabilities)
+        started = store.acquire_start(claim, f"{command_prefix}:start")
+    except Exception:
+        if deferred_ipc_started and lifecycle is not None:
+            try:
+                lifecycle.revoke_attempt(intent.attempt_id)
+            except Exception:
+                pass
+        raise
     # Wire execution-state projection: begin execution tracking after launch authority
     try:
         store.begin_execution(packet.task_id, attempt.attempt_id, packet.task_revision,

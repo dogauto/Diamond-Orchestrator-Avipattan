@@ -14,6 +14,7 @@ from .controller import run_persisted
 from .domain import TaskSpec, TaskStatus
 from .errors import NotFoundError, ValidationError
 from .evidence import AttemptStatus, EvidenceRecord, ExecutionAttempt, digest_text
+from .independent_verifier import IndependentVerifier
 from .packets import ArtifactRef, PacketContext, TaskPacket
 from .policy_ipc import AttemptRevocationResult
 from .provider_gateway import ProviderExecutionGateway
@@ -76,6 +77,7 @@ class PersistedLaunch:
     ipc_socket_path: Path | None = None
     ipc_capability: str | None = None
     continuation_session_id: str | None = None
+    guardian_approval_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.store, EventStore):
@@ -106,6 +108,8 @@ class PersistedLaunch:
             text(self.agent_id, "persisted launch agent id", 256)
         if self.session_id is not None:
             text(self.session_id, "persisted launch session id", 256)
+        if self.guardian_approval_id is not None:
+            text(self.guardian_approval_id, "persisted launch guardian approval reference", 64)
         if self.agent_config_dir is not None:
             if not isinstance(self.agent_config_dir, Path):
                 raise ValidationError("agent config dir must be a pathlib.Path")
@@ -475,6 +479,7 @@ class PersistedControllerDispatcher(Dispatcher):
                 ipc_socket_path=launch.ipc_socket_path,
                 ipc_capability=launch.ipc_capability,
                 continuation_session_id=launch.continuation_session_id,
+                guardian_approval_id=launch.guardian_approval_id,
             )
         except BaseException as exec_exc:
             # Revoke IPC authority before propagating so a raised
@@ -640,6 +645,35 @@ class PersistedControllerDispatcher(Dispatcher):
                     except Exception:
                         pass
         status = self._task_status(completed.status)
+        # Bidirectional scoped-assignment consistency for terminal resume: the
+        # launch reference (or its omission) must match the live claim and
+        # receipts. A scoped claim or receipt resumed with ref=None fails.
+        audit_failure = None
+        try:
+            launch.store.audit_scoped_assignment(
+                task.task_id, completed.attempt_id,
+                launch.guardian_approval_id)
+        except Exception as exc:
+            status = TaskStatus.FAILED
+            audit_failure = f"scoped assignment resume failed; reconcile before relaunch: {exc}"
+        resume_verification = None
+        resume_failure = None
+        if completed.status is AttemptStatus.SUCCEEDED and audit_failure is None:
+            try:
+                resume_evidence = launch.store.read_resume_evidence(task.task_id, completed.attempt_id)
+                resume_verification = IndependentVerifier().verify_provider_completion(
+                    launch.packet, resume_evidence)
+                if not resume_verification.aligned:
+                    status = TaskStatus.FAILED
+                    resume_failure = "resume completion evidence failed verification; reconciliation required"
+            except Exception as exc:
+                status = TaskStatus.FAILED
+                resume_failure = f"resume completion evidence could not be verified; reconciliation required: {exc}"
+        # The audit (reconciliation) failure dominates: a tampered or missing
+        # scoped assignment must fail the resume even if completion evidence
+        # verifies, and must never release dependents.
+        if audit_failure is not None:
+            resume_failure = audit_failure
         metadata: dict[str, object] = {
             "dispatch_path": "persisted_controller",
             "resumed_from_ledger": True,
@@ -648,11 +682,20 @@ class PersistedControllerDispatcher(Dispatcher):
             "result_status": completed.result_status,
             "evidence_id": evidence_id,
         }
+        if resume_verification is not None:
+            metadata["resume_verification"] = {
+                "claim_type": resume_verification.claim_type,
+                "aligned": resume_verification.aligned,
+                "discrepancy": resume_verification.discrepancy,
+                "evidence_digest": resume_verification.evidence_digest,
+            }
+        if resume_failure is not None:
+            metadata["reconciliation_required"] = True
         if completed.provider_id is not None:
             metadata["provider_id"] = completed.provider_id
         if completed.adapter_id is not None:
             metadata["adapter_id"] = completed.adapter_id
-        error = None if status is TaskStatus.SUCCEEDED else completed.detail or completed.status.value
+        error = None if status is TaskStatus.SUCCEEDED else (resume_failure or completed.detail or completed.status.value)
 
         if cleanup_failed:
             metadata["cleanup_failed"] = True

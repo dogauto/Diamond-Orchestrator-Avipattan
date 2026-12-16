@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from uuid import uuid4
 
+from .evidence import EvidenceRecord
 from .errors import ConflictError, NotFoundError, ValidationError
 from .validation import bounded_int, canonical_json, command_id as validate_command_id, parse_canonical_json, text, utc_now
 
@@ -101,6 +102,59 @@ class ApprovalStoreMixin:
             "requested_permissions": requested_permissions, "approval_status": "PENDING",
             "policy_reason": policy_reason, "created_at": now,
         }
+
+    def create_guardian_assign_approval(
+        self,
+        agent_id: str,
+        task_id: str,
+        attempt_id: Optional[str],
+        payload: dict,
+        requested_permissions: list[str],
+        policy_reason: str,
+        operator_id: str,
+        presence_token: str,
+        command_id: str,
+        expires_after_seconds: int = 1800,
+    ) -> dict:
+        """Persist an operator approval for guardian.assign through the trusted
+        human-presence resolution path.
+
+        The operator identity must be a ``human:<name>`` record derived from the
+        OS account by the CLI approval boundary (never a caller-asserted
+        string).  ``presence_token`` is the fresh nonce the presence gate
+        generated and showed to the operator; it is stored in the decision
+        evidence exactly as the CLI resolution path writes it.  A caller may
+        not assert verified presence itself: the evidence is reconstructed
+        here from the two trusted fields only.
+        """
+        from .guardian_assignment import GUARDIAN_ASSIGN_TOOL
+        if (type(operator_id) is not str or not operator_id.startswith("human:")
+                or len(operator_id) <= len("human:") or not operator_id[len("human:"):].strip()):
+            raise ValidationError("guardian assign approval requires a trusted human: operator identity with a nonblank username")
+        text(operator_id, "operator identity", 128)
+        if type(presence_token) is not str or not presence_token.strip():
+            raise ValidationError("guardian assign approval requires a presence token from the human presence gate")
+        if not all(type(item) is str and item for item in requested_permissions):
+            raise ValidationError("guardian assign permissions must be a list of non-empty strings")
+        presence_evidence = {
+            "operator_id": operator_id,
+            "presence_verified": True,
+            "presence_token": presence_token,
+            "presence_evidence_digest": hashlib.sha256(presence_token.encode()).hexdigest(),
+        }
+        request = self.create_approval_request(
+            agent_id, task_id, attempt_id, None, GUARDIAN_ASSIGN_TOOL, payload,
+            requested_permissions, policy_reason, command_id,
+            expires_after_seconds=expires_after_seconds,
+            tool_input_hash=self._tool_input_hash(payload),
+        )
+        approval_id = request["approval_id"]
+        self.resolve_approval(
+            approval_id, "APPROVED", operator_id,
+            decision_evidence=presence_evidence,
+            command_id=f"{command_id}:resolve",
+        )
+        return self.get_approval(approval_id)
 
     def get_approval(self, approval_id: str) -> Optional[dict]:
         """Fetch approval record by ID."""
@@ -209,6 +263,61 @@ class ApprovalStoreMixin:
                 "UPDATE agent_approval_state SET approval_status='CONSUMED' WHERE approval_id=? AND approval_status='APPROVED'",
                 (approval_id,),
             )
+            return cursor.rowcount == 1
+
+    def consume_exact_approval(self, approval_id: str, tool_name: str, tool_input: object,
+                                requested_permissions: list[str], command_id: str,
+                                evidence_record: EvidenceRecord | None = None,
+                                evidence_command_id: str | None = None) -> bool:
+        """Atomically validate, consume, and optionally record an exact approved operation."""
+        validate_command_id(command_id)
+        if evidence_record is not None:
+            if not isinstance(evidence_record, EvidenceRecord) or evidence_command_id is None:
+                raise ValidationError("approval consumption evidence requires a validated record and command ID")
+            validate_command_id(evidence_command_id)
+        text(approval_id, "approval_id", 128)
+        text(tool_name, "tool_name", 256)
+        if type(requested_permissions) is not list or any(type(item) is not str for item in requested_permissions):
+            raise ValidationError("requested_permissions must be an array of strings")
+        operation_hash = self._tool_input_hash(tool_input)
+        now = utc_now()
+        with self._connection(write=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM agent_approval_state WHERE approval_id=?", (approval_id,)
+            ).fetchone()
+            if row is None or row["approval_status"] != "APPROVED":
+                return False
+            if evidence_record is not None:
+                if evidence_record.attempt_id != row["attempt_id"]:
+                    raise ValidationError("approval consumption evidence attempt does not match the request")
+                if evidence_record.kind == "paradox_experiment_authorization":
+                    operation = parse_canonical_json(evidence_record.payload_json)
+                    if type(operation) is not dict or not operation.get("delivery_id") or not operation.get("stage"):
+                        raise ValidationError("experiment authorization evidence lacks delivery-stage scope")
+                    existing = connection.execute(
+                        "SELECT payload_json FROM attempt_evidence WHERE attempt_id=? AND kind=?",
+                        (evidence_record.attempt_id, "paradox_experiment_authorization"),
+                    ).fetchall()
+                    for item in existing:
+                        prior = parse_canonical_json(item["payload_json"])
+                        if (prior.get("delivery_id"), prior.get("stage")) == (
+                                operation["delivery_id"], operation["stage"]):
+                            return False
+            if (row["tool_name"] != tool_name or row["tool_input_hash"] != operation_hash
+                    or json.loads(row["requested_permissions_json"]) != requested_permissions
+                    or (row["expires_at"] is not None and row["expires_at"] <= now)):
+                return False
+            cursor = connection.execute(
+                "UPDATE agent_approval_state SET approval_status='CONSUMED' "
+                "WHERE approval_id=? AND approval_status='APPROVED' "
+                "AND (expires_at IS NULL OR expires_at>?)",
+                (approval_id, now),
+            )
+            if cursor.rowcount == 1 and evidence_record is not None:
+                self._insert_evidence(
+                    connection, evidence_record, evidence_command_id,
+                    canonical_json(evidence_record.to_dict()),
+                )
             return cursor.rowcount == 1
 
     def cancel_approval(self, approval_id: str, command_id: str) -> dict:

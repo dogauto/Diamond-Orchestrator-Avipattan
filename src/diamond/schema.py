@@ -2,6 +2,8 @@ import sqlite3
 import os
 import re
 import tempfile
+import json
+import math
 from pathlib import Path
 from contextlib import closing
 
@@ -1046,6 +1048,63 @@ def _check_rowid_legacy(connection: sqlite3.Connection, table: str) -> None:
         raise StorageError(f"table {table} must be WITHOUT ROWID; legacy storage is unsupported")
 
 
+def _validate_guardian_extension(connection: sqlite3.Connection) -> bool:
+    """Recognize only the existing, exact Guardian extension table layout."""
+    table = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='fractal_guardians'"
+    ).fetchone()
+    if table is None:
+        return False
+    columns = connection.execute("PRAGMA table_info(fractal_guardians)").fetchall()
+    expected_columns = ("guardian_id", "parent_guardian_id", "scope_json", "status", "created_at",
+                        "revoked_at", "revocation_reason", "command_id", "request_json")
+    expected_shape = (("guardian_id", "TEXT", 1, 1), ("parent_guardian_id", "TEXT", 0, 0),
+                      ("scope_json", "TEXT", 1, 0), ("status", "TEXT", 1, 0),
+                      ("created_at", "TEXT", 1, 0), ("revoked_at", "TEXT", 0, 0),
+                      ("revocation_reason", "TEXT", 0, 0), ("command_id", "TEXT", 1, 0),
+                      ("request_json", "TEXT", 1, 0))
+    actual_shape = tuple((row[1], row[2].upper(), row[3], row[5]) for row in columns)
+    if tuple(row[1] for row in columns) != expected_columns or actual_shape != expected_shape:
+        raise StorageError("fractal_guardians has an unrecognized table layout")
+    _check_rowid_legacy(connection, "fractal_guardians")
+    unique_command = False
+    for index in connection.execute("PRAGMA index_list(fractal_guardians)").fetchall():
+        if index[2] and tuple(row[2] for row in connection.execute(
+                f"PRAGMA index_info({index[1]})").fetchall()) == ("command_id",):
+            unique_command = True
+            break
+    if not unique_command:
+        raise StorageError("fractal_guardians lacks its unique command identity")
+    required_scope = {"owned_paths", "network_access", "execution_policy", "allowed_tools",
+                      "max_memory_bytes", "timeout_seconds", "token_hmac", "depth"}
+    for row in connection.execute(
+            "SELECT guardian_id,parent_guardian_id,scope_json,status,request_json FROM fractal_guardians"):
+        try:
+            scope = json.loads(row["scope_json"])
+            request = json.loads(row["request_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise StorageError("fractal_guardians contains malformed JSON") from exc
+        if (type(scope) is not dict or set(scope) != required_scope or type(request) is not dict
+                or request.get("operation") not in {"create_guardian", "delegate_child"}
+                or row["status"] not in {"ACTIVE", "REVOKED"}
+                or not isinstance(row["guardian_id"], str)
+                or row["parent_guardian_id"] is not None and not isinstance(row["parent_guardian_id"], str)
+                or type(scope["owned_paths"]) is not list
+                or any(not isinstance(path, str) for path in scope["owned_paths"])
+                or type(scope["allowed_tools"]) is not list
+                or any(not isinstance(tool, str) for tool in scope["allowed_tools"])
+                or type(scope["depth"]) is not int or scope["depth"] < 0
+                or type(scope["max_memory_bytes"]) is not int or scope["max_memory_bytes"] < 0
+                or type(scope["timeout_seconds"]) not in (int, float)
+                or not math.isfinite(scope["timeout_seconds"]) or scope["timeout_seconds"] <= 0
+                or not isinstance(scope["network_access"], str)
+                or not isinstance(scope["execution_policy"], str)
+                or not isinstance(scope["token_hmac"], str)
+                or request.get("scope") != scope):
+            raise StorageError("fractal_guardians contains an invalid persisted record")
+    return True
+
+
 def check_schema(connection: sqlite3.Connection, initialize: bool = False) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     if version == 0 and initialize:
@@ -1112,11 +1171,14 @@ def migrate_schema(connection: sqlite3.Connection) -> None:
             if match
         }
         expected_names = {name for _, name in expected_objects if name is not None}
+        has_guardian_extension = _validate_guardian_extension(connection)
         actual = connection.execute(
             "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
         ).fetchall()
         allowed_legacy_objects = {"provider_health", "provider_metadata",
                                   "provider_metadata_events"} if version in {7, 8, 9} else set()
+        if has_guardian_extension:
+            allowed_legacy_objects.add("fractal_guardians")
         # provider_metadata_events triggers survived past schema-11 because the
         # early cleanup did not drop them; they are harmless but no longer part
         # of the canonical layout. Allow them through any migration version so a

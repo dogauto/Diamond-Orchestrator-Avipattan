@@ -168,6 +168,8 @@ class UniversalDirectoryStoreMixin:
             raise ValidationError(f"invalid node_type: {node_type}")
         if not parent_node_id and node_type != "DIRECTOR":
             raise ValidationError("non-root nodes must have a parent")
+        if type(metadata) is not dict:
+            raise ValidationError("directory metadata must be a JSON object")
         validate_command_id(command_id)
         text(name, "node name", 256)
         text(owner_id, "owner_id", 256)
@@ -225,20 +227,29 @@ class UniversalDirectoryStoreMixin:
                 "SELECT * FROM universal_directory_nodes WHERE command_id=?", (command_id,)
             ).fetchone()
             if existing:
-                return self._decode_directory_node(existing)
+                saved = self._decode_directory_node(existing)
+                if (saved.node_type, saved.parent_node_id, saved.name, saved.owner_id, saved.provider,
+                    saved.runtime_session_id, saved.capability_binding_id, canonical_json(saved.metadata)) != (
+                    node_type, parent_node_id, name, owner_id, provider, runtime_session_id,
+                    capability_binding_id, canonical_json(metadata)):
+                    raise CommandConflictError(f"directory command {command_id} was reused for changed node content")
+                return saved
 
             # Check agent_runtime_commands for different request
             previous = connection.execute(
                 "SELECT request_json FROM agent_runtime_commands WHERE command_id=?", (command_id,)
             ).fetchone()
             if previous:
-                if previous["request_json"] != request_json:
-                    raise CommandConflictError(f"command {command_id} already committed different input")
-                return self._decode_directory_node(
-                    connection.execute(
-                        "SELECT * FROM universal_directory_nodes WHERE command_id=?", (command_id,)
-                    ).fetchone()
-                )
+                prior = parse_canonical_json(previous["request_json"])
+                prior_node = prior.get("node") if type(prior) is dict else None
+                if (type(prior_node) is not dict
+                        or any(prior_node.get(key) != value for key, value in {
+                            "node_type": node_type, "parent_node_id": parent_node_id, "name": name,
+                            "owner_id": owner_id, "provider": provider, "runtime_session_id": runtime_session_id,
+                            "capability_binding_id": capability_binding_id, "metadata": metadata,
+                        }.items())):
+                    raise CommandConflictError(f"command {command_id} already committed different directory input")
+                raise StorageError(f"directory command {command_id} has no matching node projection")
 
             connection.execute(
                 """INSERT INTO universal_directory_nodes
@@ -291,13 +302,30 @@ class UniversalDirectoryStoreMixin:
             ).fetchone()
             if not row:
                 raise NotFoundError(f"node {node_id} not found")
-            path = row["lineage_path"]
-            # Get all ancestors by matching path prefixes
-            rows = connection.execute(
-                "SELECT * FROM universal_directory_nodes WHERE ? LIKE lineage_path || '%' ORDER BY depth",
-                (path,),
-            ).fetchall()
-            return tuple(self._decode_directory_node(r) for r in rows)
+            lineage = []
+            visited = set()
+            child = row
+            while child is not None:
+                if child["node_id"] in visited:
+                    raise StorageError("directory parent chain contains a cycle")
+                visited.add(child["node_id"])
+                lineage.append(self._decode_directory_node(child))
+                parent_id = child["parent_node_id"]
+                if parent_id is None:
+                    if child["depth"] != 0 or child["lineage_path"] != f"/{child['name']}":
+                        raise StorageError("directory root depth or lineage path is inconsistent")
+                    break
+                parent = connection.execute(
+                    "SELECT * FROM universal_directory_nodes WHERE node_id=?", (parent_id,)
+                ).fetchone()
+                if parent is None:
+                    raise StorageError("directory parent node is missing")
+                if (child["depth"] != parent["depth"] + 1
+                        or child["parent_digest"] != parent["self_digest"]
+                        or child["lineage_path"] != f"{parent['lineage_path']}/{child['name']}"):
+                    raise StorageError("directory parent relationship is inconsistent")
+                child = parent
+            return tuple(reversed(lineage))
 
     def get_children(self, parent_node_id: str) -> tuple[DirectoryNode, ...]:
         with self._connection(write=False) as connection:

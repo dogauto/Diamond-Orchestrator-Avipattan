@@ -32,7 +32,11 @@ class IntegrationTests(ProjectCase):
         self.base_manifest = workspace_manifest(self.target)
         self.runs = {}
 
-    def build(self, versions=None, *, owned=("src/value.py",), session="fixture-session"):
+    def reset_store(self):
+        self.ledger = EventStore(self.base.resolve() / "state" / f"diamond-{uuid4().hex}.sqlite3")
+        self.workflows = WorkflowStore(self.ledger)
+
+    def build(self, versions=None, *, owned=("src/value.py",), session="fixture-session", assert_status=True):
         versions = versions or ({owned[0]: "def value(): return 42\n"},)
         identifier = uuid4().hex
         root = self.base.resolve() / f"fork-{identifier}"
@@ -61,7 +65,8 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
         for index in range(len(versions)):
             snapshot = asyncio.run(run_step(self.ledger, identifier, snapshot.revision, spec.config_digest, str(executable), "fake-only"))
             expected = WorkflowStatus.VERIFIED if index == len(versions) - 1 else WorkflowStatus.NEEDS_CORRECTION
-            self.assertEqual(snapshot.status, expected, snapshot.detail)
+            if assert_status:
+                self.assertEqual(snapshot.status, expected, snapshot.detail)
             steps.append(snapshot)
         self.runs[identifier] = steps
         return snapshot
@@ -204,28 +209,32 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
                 return record(ledger, attempt_id, kind, payload, suffix)
 
         with patch("diamond.workflow.record", side_effect=omit):
-            snapshot = self.build()
+            snapshot = self.build(assert_status=False)
+        self.assertEqual(snapshot.status, WorkflowStatus.BLOCKED, snapshot.detail)
         self.assertEqual(self.ledger.get_attempt(snapshot.active_attempt_id).status, AttemptStatus.SUCCEEDED)
-        with self.assertRaisesRegex(ExecutionGuardError, "workflow_verification"):
+        with self.assertRaisesRegex(ExecutionGuardError, "controller-verified workflow"):
             self.capture(snapshot)
 
     def test_required_tests_aggregate_cannot_hide_failed_or_unproven_outcomes(self) -> None:
         for defect in ({"returncode": 7}, {"returncode": False}, {"execution_status": "nonzero"},
                        {"cleanup_complete": 1}, {"passed": 1}):
             with self.subTest(defect=defect):
+                self.reset_store()
                 def forge(ledger, attempt_id, kind, payload, suffix):
                     if kind == "required_tests":
                         payload["tests"][0].update(defect)
                     return record(ledger, attempt_id, kind, payload, suffix)
 
                 with patch("diamond.workflow.record", side_effect=forge):
-                    snapshot = self.build()
+                    snapshot = self.build(assert_status=False)
+                self.assertEqual(snapshot.status, WorkflowStatus.BLOCKED, snapshot.detail)
                 with self.assertRaises(ExecutionGuardError):
                     self.capture(snapshot)
 
     def test_test_digest_artifact_digest_and_individual_test_evidence_are_bound(self) -> None:
         for defect in ("tests_digest", "artifact", "individual"):
             with self.subTest(defect=defect):
+                self.reset_store()
                 def forge(ledger, attempt_id, kind, payload, suffix):
                     if kind == "workflow_verification" and defect == "tests_digest":
                         payload["tests_digest"] = "0" * 64
@@ -237,7 +246,8 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
                     return record(ledger, attempt_id, kind, payload, suffix)
 
                 with patch("diamond.workflow.record", side_effect=forge):
-                    snapshot = self.build()
+                    snapshot = self.build(assert_status=False)
+                self.assertEqual(snapshot.status, WorkflowStatus.BLOCKED, snapshot.detail)
                 with self.assertRaises((ExecutionGuardError, ValidationError, ConflictError)):
                     self.capture(snapshot)
 
@@ -248,8 +258,9 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
                     return replace(TaskSpec(*args, **kwargs), **changes)
 
                 with patch("diamond.workflow.TaskSpec", side_effect=substitute):
-                    snapshot = self.build()
-                with self.assertRaises(ValidationError):
+                    snapshot = self.build(assert_status=False)
+                self.assertEqual(snapshot.status, WorkflowStatus.BLOCKED)
+                with self.assertRaises((ValidationError, ExecutionGuardError)):
                     self.capture(snapshot)
 
     def test_mutable_author_projection_cannot_forge_a_provider_session(self) -> None:
@@ -447,6 +458,7 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
         for changes in ({"session_id": "invented-session"}, {"stdout_sha256": "0" * 64}, {"execution_status": "nonzero"},
                         {"cleanup_complete": 1}, {"argv": {}}, {"stdout": "\ud800"}, {"redacted_fields": [0]}):
             with self.subTest(changes=changes):
+                self.reset_store()
                 def forge(connection, item, command_id, request):
                     if item.kind == "provider_result":
                         payload = json.loads(item.payload_json)
@@ -456,6 +468,7 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
                     evidence(connection, item, command_id, request)
 
                 with patch.object(EventStore, "_insert_evidence", new=staticmethod(forge)):
-                    snapshot = self.build()
+                    snapshot = self.build(assert_status=False)
+                self.assertEqual(snapshot.status, WorkflowStatus.BLOCKED, snapshot.detail)
                 with self.assertRaises((ValidationError, ExecutionGuardError)):
                     self.capture(snapshot)

@@ -8,6 +8,8 @@ from .errors import CommandConflictError, ConflictError, ExecutionGuardError, St
 from .packets import TaskPacket, _digest
 from .validation import bounded_int, canonical_json, command_id as validate_command_id, exact_keys, task_id, text, utc_now, utc_timestamp
 from .validation import parse_canonical_json
+from .guardian_assignment import (GUARDIAN_ASSIGN_EVIDENCE, apply_scoped_assignment,
+                                  bind_preexisting_accepted_packet, scoped_retry_guard)
 
 if TYPE_CHECKING:
     from .store import EventStore
@@ -54,7 +56,8 @@ class DispatchClaim:
 def reserve(store: "EventStore", packet: TaskPacket, attempt: ExecutionAttempt, owner: str,
             command_id: str, max_workers: int, *, provider_metadata=None,
             available_capabilities: tuple[str, ...] = (), available_tools: tuple[str, ...] = (),
-            permission_mode: str = "plan", dependencies_satisfied: bool = False) -> tuple[DispatchClaim, ExecutionAttempt]:
+            permission_mode: str = "plan", dependencies_satisfied: bool = False,
+            guardian_approval_id: str | None = None) -> tuple[DispatchClaim, ExecutionAttempt]:
     if not isinstance(packet, TaskPacket) or not isinstance(attempt, ExecutionAttempt):
         raise ValidationError("reserve_dispatch requires a validated packet and attempt")
     validate_command_id(command_id)
@@ -76,6 +79,10 @@ def reserve(store: "EventStore", packet: TaskPacket, attempt: ExecutionAttempt, 
     request = canonical_json({"operation": "dispatch_claim", "packet_digest": packet.packet_digest(),
                               "attempt": attempt.to_dict(), "owner": owner, "max_workers": max_workers,
                               "dependencies_satisfied": dependencies_satisfied})
+    scoped = guardian_approval_id is not None
+    if scoped:
+        text(guardian_approval_id, "guardian approval reference", 64)
+        request = canonical_json(dict(parse_canonical_json(request), guardian_approval_id=guardian_approval_id))
     intent_command = f"{command_id}:intent"
     validate_command_id(intent_command)
     with store._connection(write=True) as connection:
@@ -86,6 +93,23 @@ def reserve(store: "EventStore", packet: TaskPacket, attempt: ExecutionAttempt, 
             intent = connection.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt.attempt_id,)).fetchone()
             if intent is None:
                 raise StorageError("dispatch command points to missing attempt")
+            if scoped:
+                scoped_retry_guard(
+                    connection, attempt.attempt_id, guardian_approval_id,
+                    task_id=packet.task_id, task_revision=packet.task_revision,
+                    packet_digest=packet.packet_digest())
+            else:
+                # Idempotent retry for unscoped: check for stray scoped claim/receipt
+                stray = connection.execute(
+                    """SELECT 1 FROM dispatch_claims
+                       WHERE task_id=? AND json_extract(request_json, '$.guardian_approval_id') IS NOT NULL
+                       UNION
+                       SELECT 1 FROM attempt_evidence e JOIN attempts a ON a.attempt_id=e.attempt_id
+                       WHERE a.task_id=? AND e.kind=?""",
+                    (packet.task_id, packet.task_id, GUARDIAN_ASSIGN_EVIDENCE)).fetchone()
+                if stray:
+                    raise ConflictError(
+                        "task has a scoped dispatch claim or stray Guardian receipt; unscoped retry is forbidden; reconcile")
             return store._decode_claim(previous), store._decode_attempt(intent)
         current = store._read_task(connection, packet.task_id)
         if current.revision != packet.task_revision:
@@ -114,11 +138,26 @@ def reserve(store: "EventStore", packet: TaskPacket, attempt: ExecutionAttempt, 
                             packet.task_id, packet.attempt_id)
         if connection.execute("SELECT 1 FROM attempts WHERE attempt_id=?", (attempt.attempt_id,)).fetchone():
             raise ConflictError("attempt already exists; use its original dispatch command")
-        bound_attempt = store._bind_attempt_connection(
-            connection, packet, attempt, provider_metadata,
-            available_capabilities=available_capabilities,
-            available_tools=available_tools,
-        )
+        if scoped:
+            bound_attempt, _ = bind_preexisting_accepted_packet(store, connection, packet, attempt)
+        else:
+            # Fail closed: a task that carries a scoped dispatch claim or a
+            # Guardian assignment receipt may not reserve an unscoped attempt.
+            stray = connection.execute(
+                """SELECT 1 FROM dispatch_claims
+                   WHERE task_id=? AND json_extract(request_json, '$.guardian_approval_id') IS NOT NULL
+                   UNION
+                   SELECT 1 FROM attempt_evidence e JOIN attempts a ON a.attempt_id=e.attempt_id
+                   WHERE a.task_id=? AND e.kind=?""",
+                (packet.task_id, packet.task_id, GUARDIAN_ASSIGN_EVIDENCE)).fetchone()
+            if stray:
+                raise ConflictError(
+                    "task has a scoped dispatch claim or stray Guardian receipt; unscoped reservation is forbidden; reconcile")
+            bound_attempt = store._bind_attempt_connection(
+                connection, packet, attempt, provider_metadata,
+                available_capabilities=available_capabilities,
+                available_tools=available_tools,
+            )
         store._insert_attempt(connection, bound_attempt, intent_command,
                               canonical_json({"operation": "attempt_begin", "attempt": bound_attempt.to_dict(),
                                               "available_capabilities": list(available_capabilities),
@@ -142,7 +181,10 @@ def reserve(store: "EventStore", packet: TaskPacket, attempt: ExecutionAttempt, 
             available_tools=available_tools or packet.allowed_tools,
             permission_mode=permission_mode,
         )
-        claim = DispatchClaim(attempt.attempt_id, packet.task_id, packet.task_revision, packet.attempt_id,
+        if scoped:
+            apply_scoped_assignment(store, connection, packet, bound_attempt, guardian_approval_id,
+                                    command_id, utc_now())
+        claim = DispatchClaim(attempt.attempt_id, packet.task_id, packet.task_revision, attempt.attempt_id,
                               packet.packet_digest(), owner, utc_now())
         connection.execute("""INSERT INTO dispatch_claims
             (claim_id,schema_version,task_id,task_revision,attempt_id,packet_digest,packet_json,owner,created_at,command_id,request_json)

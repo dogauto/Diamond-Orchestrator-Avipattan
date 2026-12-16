@@ -18,6 +18,10 @@ except ImportError:
     pwd = None  # type: ignore[assignment]
 
 from diamond.errors import ValidationError
+from diamond.domain import Provider, Role, TaskSpec
+from diamond.evidence import AttemptStatus, EvidenceRecord, ExecutionAttempt, digest_text
+from diamond.packets import OutputContract, PacketContext, TaskPacket
+from diamond.skills import SkillRegistry
 from diamond.store import EventStore
 from diamond.validation import canonical_json, utc_now
 
@@ -56,11 +60,11 @@ class ApprovalStateTests(TestCase):
         return self.store.create_approval_request(
             agent_id=self.agent_id,
             task_id=self.task_id,
-            attempt_id="attempt-test",
+            attempt_id=kwargs.get("attempt_id", "a" * 32),
             execution_id=f"exec-{uuid.uuid4().hex[:8]}",
             tool_name=kwargs.get("tool_name", "Write"),
             tool_input=tool_input,
-            requested_permissions=["tool_execution"],
+            requested_permissions=kwargs.get("requested_permissions", ["tool_execution"]),
             policy_reason=kwargs.get("policy_reason", "Requires human approval"),
             command_id=cmd_id,
             expires_after_seconds=kwargs.get("expires_after", 1800),
@@ -227,6 +231,83 @@ class ApprovalStateTests(TestCase):
         # Re-read record to confirm CONSUMED status
         final = self.store.get_approval(approval_id)
         self.assertEqual(final["approval_status"], "CONSUMED")
+
+    def test_exact_operation_consumption_is_bound_and_single_use(self):
+        tool_input = {"delivery_id": "d" * 32, "test_argv": ["python3", "-m", "unittest"]}
+        approval = self._create_approval(
+            tool_input=tool_input, tool_name="paradox.discriminating_test",
+            requested_permissions=["run_declared_delivery_test"])
+        approval_id = approval["approval_id"]
+        self.store.resolve_approval(approval_id, "APPROVED", "human:operator", command_id="exact-approve")
+        self.assertFalse(self.store.consume_exact_approval(
+            approval_id, "paradox.discriminating_test", {**tool_input, "delivery_id": "e" * 32},
+            ["run_declared_delivery_test"], "exact-wrong-input"))
+        self.assertFalse(self.store.consume_exact_approval(
+            approval_id, "Write", tool_input, ["run_declared_delivery_test"], "exact-wrong-tool"))
+        self.assertFalse(self.store.consume_exact_approval(
+            approval_id, "paradox.discriminating_test", tool_input, ["tool_execution"], "exact-wrong-permission"))
+        self.assertTrue(self.store.consume_exact_approval(
+            approval_id, "paradox.discriminating_test", tool_input,
+            ["run_declared_delivery_test"], "exact-consume"))
+        self.assertFalse(self.store.consume_exact_approval(
+            approval_id, "paradox.discriminating_test", tool_input,
+            ["run_declared_delivery_test"], "exact-consume-again"))
+
+    def test_exact_operation_consumption_rejects_expired_approval(self):
+        tool_input = {"test_name": "bounded"}
+        approval = self._create_approval(
+            tool_input=tool_input, tool_name="paradox.discriminating_test",
+            requested_permissions=["run_declared_delivery_test"])
+        approval_id = approval["approval_id"]
+        self.store.resolve_approval(approval_id, "APPROVED", "human:operator", command_id="expired-exact-approve")
+        with self.store._connection(write=True) as connection:
+            connection.execute("UPDATE agent_approval_state SET expires_at=? WHERE approval_id=?",
+                               ("2000-01-01T00:00:00.000000Z", approval_id))
+        self.assertFalse(self.store.consume_exact_approval(
+            approval_id, "paradox.discriminating_test", tool_input,
+            ["run_declared_delivery_test"], "expired-exact-consume"))
+
+    def test_only_one_experiment_approval_can_be_consumed_per_delivery_stage(self):
+        delivery_id = "d" * 32
+        attempt_id = uuid.uuid4().hex
+        spec = TaskSpec(self.task_id, "atomic experiment approval fixture", Role.QA, Provider.CLAUDE,
+                        owned_paths=(), allowed_tools=(sys.executable,), timeout_seconds=5,
+                        workspace_root_value=str(self.workspace))
+        self.store.create(spec, "atomic-experiment-task")
+        context = PacketContext(1, "1" * 64, "2" * 64, "3" * 64)
+        packet = TaskPacket.from_task_spec(spec, attempt_id, self.workspace, 1,
+            context.plan_digest, context.base_digest, context.config_digest,
+            SkillRegistry(()), (), OutputContract("text", (), 4096))
+        execution = ExecutionAttempt(attempt_id, self.task_id, 1, Role.QA, Provider.CLAUDE,
+            sys.executable, packet.workspace_root, AttemptStatus.INTENDED, utc_now())
+        claim, _ = self.store.reserve_dispatch(packet, execution, "synthetic-controller", "atomic-experiment-claim")
+        self.store.acquire_start(claim, "atomic-experiment-start")
+        operations = [
+            {"delivery_id": delivery_id, "stage": "qa", "rationale": "first"},
+            {"delivery_id": delivery_id, "stage": "qa", "rationale": "second"},
+        ]
+        approvals = [self._create_approval(
+            tool_input=operation, tool_name="paradox.discriminating_test",
+            requested_permissions=["run_declared_delivery_test"], attempt_id=attempt_id) for operation in operations]
+        for index, approval in enumerate(approvals):
+            self.store.resolve_approval(approval["approval_id"], "APPROVED", "human:operator",
+                                        command_id=f"race-approve-{index}")
+
+        def authorization_evidence(approval, operation):
+            payload = {"delivery_id": delivery_id, "stage": "qa", "approval_id": approval["approval_id"]}
+            encoded = canonical_json(payload)
+            return EvidenceRecord(uuid.uuid4().hex, attempt_id, "paradox_experiment_authorization",
+                                  utc_now(), encoded, digest_text(encoded))
+
+        first = authorization_evidence(approvals[0], operations[0])
+        self.assertTrue(self.store.consume_exact_approval(
+            approvals[0]["approval_id"], "paradox.discriminating_test", operations[0],
+            ["run_declared_delivery_test"], "race-consume-0", first, "race-evidence-0"))
+        second = authorization_evidence(approvals[1], operations[1])
+        self.assertFalse(self.store.consume_exact_approval(
+            approvals[1]["approval_id"], "paradox.discriminating_test", operations[1],
+            ["run_declared_delivery_test"], "race-consume-1", second, "race-evidence-1"))
+        self.assertEqual(self.store.get_approval(approvals[1]["approval_id"])["approval_status"], "APPROVED")
 
     def test_deny_cannot_be_overridden(self):
         """DENY cannot be overridden by later APPROVE."""

@@ -4,6 +4,7 @@ import os
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from .adapters import PermissionMode, build_invocation
 from .controller import run_persisted
@@ -12,7 +13,8 @@ from .delivery_gates import provider_response
 from .delivery_store import DeliveryStore
 from .domain import Provider, Role, TaskSpec
 from .errors import ConflictError, ExecutionGuardError, ValidationError
-from .evidence import AttemptStatus, ExecutionAttempt, digest_text
+from .evidence import AttemptStatus, EvidenceRecord, ExecutionAttempt, digest_text
+from .paradox import EvidenceClass, EvidencePolarity, EpistemicEvidence, assess_evidence
 from .packets import OutputContract, PacketContext, TaskPacket
 from .skill_catalog import load_skill_catalog
 from .store import EventStore
@@ -248,3 +250,82 @@ async def run_stage(ledger: EventStore, identifier: str, revision: int, config_d
                 schema_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+async def run_discriminating_experiment(ledger: EventStore, delivery_id: str, revision: int,
+                                       approval_id: str, consume_command_id: str) -> dict:
+    """Run one human-approved declared test and append its evidence without reopening delivery."""
+    deliveries = DeliveryStore(ledger)
+    before = deliveries.replay(delivery_id)
+    if before.revision != revision or before.status is not DeliveryStatus.REJECTED:
+        raise ConflictError("experiment requires the current rejected delivery revision")
+    verify_test_inputs(before.test_inputs_json)
+    verify_workspace(before.spec.work_spec(), before.manifest_json)
+    operation = deliveries.consume_discriminating_test_approval(
+        delivery_id, revision, approval_id, consume_command_id)
+
+    current = deliveries.replay(delivery_id)
+    role = next(item for item in ROLES if item.value == operation["stage"])
+    gate_report = parse_canonical_json(current.reports_json)[role.value]
+    test = next(item for item in current.spec.tests if item.name == operation["test_name"])
+    selected_spec = replace(current.spec.work_spec(), tests=(test,))
+    verification = WorkflowSnapshot(
+        selected_spec, WorkflowStatus.BUILDING, current.revision, 0, current.manifest_json,
+        current.active_task_id, current.active_attempt_id, None, current.updated_at,
+    )
+    phase = f"paradox-experiment:{approval_id}"
+    result = await required_tests(ledger, verification, phase)
+    verify_test_inputs(current.test_inputs_json)
+    records = ledger.evidence(current.active_task_id)
+    authorization_record = next((item for item in records if item.attempt_id == current.active_attempt_id
+                                 and item.kind == "paradox_experiment_authorization"
+                                 and parse_canonical_json(item.payload_json).get("approval_id") == approval_id), None)
+    result_record = next((item for item in records if item.attempt_id == current.active_attempt_id
+                          and item.kind == "required_tests"
+                          and parse_canonical_json(item.payload_json).get("phase") == phase), None)
+    if authorization_record is None or result_record is None:
+        raise ExecutionGuardError("approved experiment completed without persisted authorization and test receipts")
+
+    assertions = [EpistemicEvidence.from_dict(item) for item in gate_report["epistemic_assertions"]]
+    prior_assessment = gate_report["epistemic_assessment"]
+    assertions.append(EpistemicEvidence(
+        evidence_id=f"experiment-tests:{result_record.evidence_id}",
+        proposition_id=prior_assessment["proposition_id"],
+        candidate_digest=operation["candidate_digest"],
+        polarity=EvidencePolarity.SUPPORT if result["passed"] else EvidencePolarity.REFUTE,
+        evidence_class=EvidenceClass.VERIFICATION,
+        source_id="diamond-controller-test-runner",
+        acquisition_root=result_record.evidence_id,
+        payload_digest=result_record.digest_sha256,
+        observed_at=result_record.created_at,
+        provenance_valid=True,
+    ))
+    assertions_tuple = tuple(assertions)
+    assessment = assess_evidence(
+        prior_assessment["proposition_id"], operation["candidate_digest"], assertions_tuple,
+        max(item.observed_at for item in assertions_tuple),
+    )
+    payload = {
+        "schema_version": 1,
+        "approval_id": approval_id,
+        "operation_digest": digest_text(canonical_json(operation)),
+        "authorization_evidence_id": authorization_record.evidence_id,
+        "prior_assessment_digest": prior_assessment["evidence_digest"],
+        "result_evidence_id": result_record.evidence_id,
+        "result": result,
+        "assertions": [item.to_dict() for item in assertions_tuple],
+        "assessment": assessment.to_dict(),
+    }
+    encoded = canonical_json(payload)
+    experiment_record = EvidenceRecord(
+        uuid4().hex, current.active_attempt_id, "paradox_experiment", utc_now(), encoded, digest_text(encoded))
+    ledger.record_evidence(experiment_record, f"paradox:experiment:{approval_id}")
+    return {
+        "approval_id": approval_id,
+        "delivery_id": delivery_id,
+        "delivery_revision": current.revision,
+        "result_evidence_id": result_record.evidence_id,
+        "experiment_evidence_id": experiment_record.evidence_id,
+        "result": result,
+        "assessment": assessment.to_dict(),
+    }

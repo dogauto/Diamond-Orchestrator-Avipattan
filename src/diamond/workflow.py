@@ -14,6 +14,7 @@ from .domain import Provider, Role, TaskSpec
 from .errors import ConflictError, ExecutionGuardError, StorageError, ValidationError
 from .evidence import AttemptStatus, EvidenceRecord, ExecutionAttempt, digest_text, environment_secrets, safe_excerpt
 from .learning import KINDS, LearningStore
+from .paradox import EvidenceClass, EvidencePolarity, EpistemicEvidence, EpistemicState, assess_evidence
 from .packets import ArtifactRef, OutputContract, PacketContext, TaskPacket
 from .skill_catalog import load_skill_catalog
 from .store import EventStore
@@ -238,7 +239,7 @@ async def run_step(ledger: EventStore, workflow_id: str, expected_revision: int,
         provider_remaining = step_deadline - time.monotonic()
         if provider_remaining <= 0:
             return _block(workflows, active, "workflow step deadline expired before provider dispatch")
-        completed, result, _, _ = await run_persisted(ledger, packet, attempt, invocation, Path(packet.workspace_root),
+        completed, result, _, provider_evidence = await run_persisted(ledger, packet, attempt, invocation, Path(packet.workspace_root),
             f"workflow:{workflow_id}", f"step:{attempt.attempt_id}", registry, context,
             timeout_seconds=max(1, int(provider_remaining)), max_workers=active.spec.max_workers)
         if learning is not None and completed.started_at is not None:
@@ -301,7 +302,7 @@ async def run_step(ledger: EventStore, workflow_id: str, expected_revision: int,
             # Correction workflows retain the candidate for their authorized debugger round.
             active, artifacts = workflows.publish(active, response)
             manifest = active.manifest_json
-            report = await required_tests(ledger, active, verification_phase)
+            report = await required_tests(ledger, active, verification_phase, deadline=step_deadline)
         verify_workspace(active.spec, manifest)
         if workflows.get(workflow_id) != active:
             raise ConflictError("workflow authorization changed during verification")
@@ -310,15 +311,44 @@ async def run_step(ledger: EventStore, workflow_id: str, expected_revision: int,
             if hashlib.sha256(path.read_bytes()).hexdigest() != artifact.digest_sha256:
                 raise ConflictError("artifact changed after required tests")
         missing = [relative for relative in active.spec.owned_paths if relative not in parse_canonical_json(manifest)]
-        passed = report["passed"] and not missing
+        candidate_digest = digest_text(manifest)
+        test_records = [item for item in ledger.evidence(active.active_task_id)
+                        if item.attempt_id == attempt.attempt_id and item.kind == "required_tests"
+                        and parse_canonical_json(item.payload_json).get("phase") == verification_phase
+                        and parse_canonical_json(item.payload_json).get("candidate_digest") == candidate_digest]
+        if len(test_records) != 1 or provider_evidence is None:
+            raise ExecutionGuardError("workflow completion is missing uniquely bound provider/test evidence")
+        tests_record = test_records[0]
+        proposition_id = f"workflow:{workflow_id}:attempt:{attempt.attempt_id}:required-tests-pass"
+        test_assertion = EpistemicEvidence(
+            evidence_id=f"tests:{tests_record.evidence_id}", proposition_id=proposition_id,
+            candidate_digest=candidate_digest,
+            polarity=EvidencePolarity.SUPPORT if report["passed"] else EvidencePolarity.REFUTE,
+            evidence_class=EvidenceClass.VERIFICATION, source_id="diamond-controller-test-runner",
+            acquisition_root=tests_record.evidence_id, payload_digest=tests_record.digest_sha256,
+            observed_at=tests_record.created_at, provenance_valid=True,
+        )
+        epistemic_assertions = (test_assertion,)
+        epistemic_assessment = assess_evidence(
+            proposition_id, candidate_digest, epistemic_assertions, tests_record.created_at)
+        passed = (report["passed"] and not missing
+                  and epistemic_assessment.current_state is EpistemicState.SUPPORTED
+                  and epistemic_assessment.verified_state is EpistemicState.SUPPORTED)
         failure = None if passed else FailurePacket(workflow_id, attempt.attempt_id, active.corrections_used,
                                                      digest_text(manifest), canonical_json(report), utc_now())
-        verification = record(ledger, attempt.attempt_id, "workflow_verification", {"candidate_digest": digest_text(manifest),
+        verification = record(ledger, attempt.attempt_id, "workflow_verification", {"candidate_digest": candidate_digest,
+            "provider_evidence_id": provider_evidence.evidence_id, "tests_evidence_id": tests_record.evidence_id,
             "artifacts": [artifact.to_dict() for artifact in artifacts], "passed": passed,
             "missing_artifacts": missing, "tests_digest": digest_text(canonical_json(report)),
+            "epistemic_assertions": [item.to_dict() for item in epistemic_assertions],
+            "epistemic_assessment": epistemic_assessment.to_dict(),
             "failure_packet": failure.to_dict() if failure else None}, "verification")
-        finished = workflows.mutate(workflow_id, "FINISHED", {"passed": passed, "manifest_json": manifest,
-            "failure": failure.to_dict() if failure else None, "detail": "required tests and artifacts verified" if passed else "required verification failed"},
+        if verification is None:
+            raise ExecutionGuardError("workflow verification evidence was not persisted")
+        finish_payload = {"passed": passed, "manifest_json": manifest,
+            "verification_evidence_id": verification.evidence_id,
+            "failure": failure.to_dict() if failure else None, "detail": "required tests and artifacts verified" if passed else "required verification failed"}
+        finished = workflows.mutate(workflow_id, "FINISHED", finish_payload,
             active.revision, f"workflow:{workflow_id}:finish:{active.revision}")
         if learning is not None and finished.status is WorkflowStatus.VERIFIED and proposal is not None:
             try:
@@ -333,7 +363,7 @@ async def run_step(ledger: EventStore, workflow_id: str, expected_revision: int,
             except StorageError:
                 learning_report["proposal_status"] = "store_unavailable"
         return finished
-    except (ValidationError, ConflictError, ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
+    except (ValidationError, ConflictError, StorageError, ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
         return _block(workflows, active, f"workflow contract or workspace validation failed: {exc}")
     except asyncio.CancelledError:
         _block(workflows, active, "workflow execution cancelled; retained test/attempt facts require reconciliation")

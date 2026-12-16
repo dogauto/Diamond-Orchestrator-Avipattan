@@ -11,7 +11,7 @@ review, and deterministic adapter/packet slices are implemented. See
 | --- | --- |
 | [Project aim](aim/PROJECT_AIM.md) | Objective, delivery order, scope and success criteria |
 | [System design](architecture/SYSTEM_DESIGN.md) | Python modules, contracts, SQLite state, adapters and recovery |
-| [Provider extensibility](architecture/PROVIDER_EXTENSIBILITY.md) | Generic adapter contract, bounded discovery, registry, and capability routing |
+| [Universal CLI Adapter Engine](plan/IMPLEMENTATION_PLAN.md#universal-cli-adapter-engine) | Planned CLI discovery, adapter generation, qualification, repair and Builder handoff |
 | [Roles and skills](architecture/ROLES_AND_SKILLS.md) | Assignments, bounded work, skill provenance and independent review |
 | [Implementation plan](plan/IMPLEMENTATION_PLAN.md) | Seven milestones and first authorized implementation slice |
 | [Dynamic agents plan](plan/DYNAMIC_AGENTS_PLAN.md) | Council-advised profile composition, provider routing, daily improvement, and acceptance milestones |

@@ -11,6 +11,7 @@ from .capability_store import CapabilityBindingStoreMixin
 from .policy_binding_store import PolicyIPCStoreMixin
 from .approval_store import ApprovalStoreMixin
 from .directory_store import UniversalDirectoryStoreMixin
+from .directory_dispatch import DispatchDirectoryIndexMixin
 from .guardians_store import GuardiansStoreMixin
 from .paradox_store import ParadoxStoreMixin
 from .domain import FOUNDATION_STATES, LedgerEvent, TaskSnapshot, TaskSpec, TaskStatus
@@ -32,7 +33,7 @@ from .validation import (bounded_int, canonical_json, command_id as validate_com
 
 class EventStore(CapabilityBindingStoreMixin, ProviderMetadataStoreMixin, ExecutionStateStoreMixin,
                  AgentRuntimeStoreMixin, AgentMessagingStoreMixin, PolicyIPCStoreMixin, ApprovalStoreMixin,
-                 UniversalDirectoryStoreMixin, ParadoxStoreMixin, GuardiansStoreMixin):
+                 UniversalDirectoryStoreMixin, DispatchDirectoryIndexMixin, ParadoxStoreMixin, GuardiansStoreMixin):
     def __init__(self, database: Path, busy_timeout_ms: int = 5000) -> None:
         if not isinstance(database, Path) or not database.is_absolute():
             raise ValidationError("database must be an absolute pathlib.Path")
@@ -307,13 +308,22 @@ class EventStore(CapabilityBindingStoreMixin, ProviderMetadataStoreMixin, Execut
     def reserve_dispatch(self, packet: TaskPacket, attempt: ExecutionAttempt, owner: str,
                          command_id: str, max_workers: int = 2, *, provider_metadata=None,
                          available_capabilities: tuple[str, ...] = (), available_tools: tuple[str, ...] = (),
-                         permission_mode: str = "plan", dependencies_satisfied: bool = False) -> tuple[DispatchClaim, ExecutionAttempt]:
-        return reserve(self, packet, attempt, owner, command_id, max_workers,
-                       provider_metadata=provider_metadata,
-                       available_capabilities=available_capabilities,
-                       available_tools=available_tools,
-                       permission_mode=permission_mode,
-                       dependencies_satisfied=dependencies_satisfied)
+                         permission_mode: str = "plan", dependencies_satisfied: bool = False,
+                         guardian_approval_id: str | None = None) -> tuple[DispatchClaim, ExecutionAttempt]:
+        claim, intent = reserve(self, packet, attempt, owner, command_id, max_workers,
+                                provider_metadata=provider_metadata,
+                                available_capabilities=available_capabilities,
+                                available_tools=available_tools,
+                                permission_mode=permission_mode,
+                                dependencies_satisfied=dependencies_satisfied,
+                                guardian_approval_id=guardian_approval_id)
+        # Directory is an observability projection, not dispatch authority.
+        # A failed index leaves the durable claim intact and is discoverable by task_lineage().
+        try:
+            self.index_dispatch_claim(claim.claim_id)
+        except Exception:
+            pass
+        return claim, intent
 
     def acquire_start(self, claim: DispatchClaim, command_id: str) -> ExecutionAttempt:
         return acquire_start(self, claim, command_id)
@@ -327,16 +337,97 @@ class EventStore(CapabilityBindingStoreMixin, ProviderMetadataStoreMixin, Execut
     def replay_attempt(self, attempt_id: str) -> ExecutionAttempt:
         validate_task_id(attempt_id)
         with self._connection(write=False) as connection:
-            current = self._read_attempt(connection, attempt_id)
-            history = {}
-            for row in connection.execute("SELECT attempt_json FROM attempt_commands WHERE attempt_id=?", (attempt_id,)):
-                item = ExecutionAttempt.from_dict(parse_canonical_json(row[0]))
-                if item.attempt_id != attempt_id or item.revision in history and history[item.revision] != item:
-                    raise StorageError("attempt command history has conflicting snapshots")
-                history[item.revision] = item
-            if sorted(history) != list(range(1, current.revision + 1)) or history[current.revision] != current:
-                raise StorageError("attempt command replay differs from its projection")
-            return history[current.revision]
+            return self._replay_attempt_connection(connection, attempt_id)
+
+    def _replay_attempt_connection(self, connection: sqlite3.Connection, attempt_id: str) -> ExecutionAttempt:
+        current = self._read_attempt(connection, attempt_id)
+        history = {}
+        for row in connection.execute("SELECT attempt_json FROM attempt_commands WHERE attempt_id=?", (attempt_id,)):
+            item = ExecutionAttempt.from_dict(parse_canonical_json(row[0]))
+            if item.attempt_id != attempt_id or item.revision in history and history[item.revision] != item:
+                raise StorageError("attempt command history has conflicting snapshots")
+            history[item.revision] = item
+        if sorted(history) != list(range(1, current.revision + 1)) or history[current.revision] != current:
+            raise StorageError("attempt command replay differs from its projection")
+        return history[current.revision]
+
+    def read_resume_evidence(self, task_id: str, attempt_id: str) -> dict[str, object]:
+        """Read one consistent, command-linked completion bundle for a restart decision."""
+        validate_task_id(task_id)
+        validate_task_id(attempt_id)
+        with self._connection(write=False) as connection:
+            task = self._read_task(connection, task_id)
+            task_rows = connection.execute("SELECT * FROM events WHERE task_id=? ORDER BY revision", (task_id,)).fetchall()
+            try:
+                replayed_task = replay_events(tuple(LedgerEvent(**dict(row)) for row in task_rows))
+            except (ValidationError, TypeError, ValueError, KeyError) as exc:
+                raise StorageError("resume task event history is invalid") from exc
+            if replayed_task != task:
+                raise StorageError("resume task projection differs from event history")
+            attempt = self._replay_attempt_connection(connection, attempt_id)
+            if attempt.task_id != task_id:
+                raise ValidationError("resume attempt belongs to a different task")
+
+            claim_rows = connection.execute(
+                "SELECT * FROM dispatch_claims WHERE attempt_id=?", (attempt_id,)).fetchall()
+            claim = self._decode_claim(claim_rows[0]) if len(claim_rows) == 1 else None
+            packet_json = claim_rows[0]["packet_json"] if len(claim_rows) == 1 else None
+            if claim is not None and (claim.task_id != task_id or claim.attempt_id != attempt_id):
+                raise StorageError("resume dispatch claim identity differs from its attempt")
+            completion_rows = []
+            for row in connection.execute("SELECT * FROM attempt_commands WHERE attempt_id=?", (attempt_id,)):
+                request = parse_canonical_json(row["request_json"])
+                if (type(request) is dict and request.get("operation") == "attempt_complete"
+                        and request.get("attempt", {}).get("attempt_id") == attempt_id):
+                    completion_rows.append((row, request))
+            provider_result = None
+            completion_command_id = None
+            completion_request = None
+            if len(completion_rows) == 1:
+                command_row, request = completion_rows[0]
+                completed_snapshot = ExecutionAttempt.from_dict(parse_canonical_json(command_row["attempt_json"]))
+                if completed_snapshot != attempt or request.get("attempt") != attempt.to_dict():
+                    raise StorageError("resume completion command differs from the replayed attempt")
+                evidence_data = request.get("evidence")
+                if type(evidence_data) is dict:
+                    evidence_row = connection.execute(
+                        "SELECT * FROM attempt_evidence WHERE evidence_id=?", (evidence_data.get("evidence_id"),)
+                    ).fetchone()
+                    if evidence_row is not None:
+                        provider_result = self._decode_evidence(evidence_row)
+                        expected_request = canonical_json({"operation": "evidence_record", "evidence": evidence_data})
+                        if (provider_result.to_dict() != evidence_data or provider_result.kind != "provider_result"
+                                or provider_result.attempt_id != attempt_id
+                                or evidence_row["command_id"] != command_row["command_id"] + ":evidence"
+                                or evidence_row["request_json"] != expected_request):
+                            raise StorageError("resume provider result is not linked to its attempt_complete command")
+                completion_command_id = command_row["command_id"]
+                completion_request = request
+            elif len(completion_rows) > 1:
+                raise StorageError("resume attempt has ambiguous completion commands")
+
+            cleanup_failures = []
+            evidence_rows = connection.execute(
+                "SELECT * FROM attempt_evidence WHERE attempt_id=? AND kind IN ('revocation_result','recovery_observation')",
+                (attempt_id,),
+            ).fetchall()
+            for row in evidence_rows:
+                item = self._decode_evidence(row)
+                data = parse_canonical_json(item.payload_json)
+                outcome = data.get("revocation_result") or data.get("outcome")
+                if (outcome in {"cleanup_failed", "authority_revoked_resource_cleanup_incomplete"}
+                        or "revocation_error" in data or data.get("cleanup_complete") is False):
+                    cleanup_failures.append(item)
+            return {
+                "task": task,
+                "attempt": attempt,
+                "dispatch_claim": claim,
+                "packet_json": packet_json,
+                "completion_command_id": completion_command_id,
+                "completion_request": completion_request,
+                "provider_result": provider_result,
+                "cleanup_failures": tuple(cleanup_failures),
+            }
 
     def _read_attempt(self, connection: sqlite3.Connection, attempt_id: str) -> ExecutionAttempt:
         row = connection.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
@@ -595,3 +686,19 @@ class EventStore(CapabilityBindingStoreMixin, ProviderMetadataStoreMixin, Execut
             rows = connection.execute("SELECT * FROM dispatch_claims WHERE task_id=? ORDER BY task_revision",
                                       (task_id,)).fetchall()
             return tuple(self._decode_claim(row) for row in rows)
+
+    def audit_scoped_assignment(self, task_id: str, attempt_id: str,
+                               descriptor_ref: str | None = None, *,
+                               recovery: bool = False) -> dict:
+        """Shared scoped-assignment consistency check on one read-only connection.
+
+        Terminal resume (recovery=False, descriptor_ref set or None): descriptor
+        reference authoritative; a scoped claim or guardian receipt resumed with
+        ref=None raises. Startup recovery (recovery=True): classification derived
+        from live approval/claim/receipt state only; never self-certifies."""
+        from .guardian_assignment import audit_scoped_assignment as _audit
+        validate_task_id(task_id)
+        validate_task_id(attempt_id)
+        with self._connection(write=False) as connection:
+            self._read_task(connection, task_id)
+            return _audit(connection, attempt_id, task_id, descriptor_ref, recovery=recovery)

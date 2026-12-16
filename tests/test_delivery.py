@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from diamond.config import load_config
-from diamond.delivery import prompt, run_stage
+from diamond.delivery import prompt, run_discriminating_experiment, run_stage
+from diamond.delivery_gates import evidence as gate_evidence
 from diamond.delivery_contracts import DeliverySpec, DeliveryStatus, ROLES
 from diamond.delivery_store import DeliveryStore
 from diamond.domain import Provider, Role, TaskSpec, TaskStatus
@@ -31,7 +32,7 @@ from diamond.workspace import workspace_manifest
 from support import ProjectCase
 
 
-class DeliveryTests(ProjectCase):
+class DeliveryFixture(ProjectCase):
     def setUp(self) -> None:
         super().setUp()
         self.root = self.base.resolve() / "target"
@@ -117,6 +118,7 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
             states.append(current)
         return states
 
+class DeliveryTests(DeliveryFixture):
     def test_exact_candidate_runs_serial_independent_stages_and_actual_tests(self) -> None:
         states = self.pipeline(self.create(self.component()))
         accepted = states[-1]
@@ -128,6 +130,9 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
         self.assertEqual(len({item["session_id"] for item in proof["gate_reports"].values()}), 4)
         for state, role in zip(states, ROLES):
             reports = json.loads(state.reports_json)
+            epistemic = reports[role.value]["epistemic_assessment"]
+            self.assertEqual(epistemic["current_state"], "SUPPORTED")
+            self.assertEqual(epistemic["verified_state"], "SUPPORTED")
             record_id = reports[role.value]["tests_evidence_id"]
             records = [item for task in self.ledger.list() for item in self.ledger.evidence(task.spec.task_id)]
             report = next(item.to_dict()["payload"] for item in records if item.evidence_id == record_id)
@@ -148,13 +153,35 @@ print(json.dumps({{'result':json.dumps(response),'session_id':session}}))
         self.assertEqual(rejected.status, DeliveryStatus.REJECTED)
         report = json.loads(rejected.reports_json)["integrator"]
         self.assertFalse(report["passed"])
+        self.assertEqual(report["epistemic_assessment"]["current_state"], "REFUTED")
+        self.assertEqual(report["epistemic_assessment"]["verified_state"], "REFUTED")
+        self.assertEqual(len(report["epistemic_assertions"]), 1)
         self.assertEqual(report["findings"][0]["severity"], "blocking")
+        self.assertEqual(self.deliveries.replay(rejected.spec.delivery_id), rejected)
         count = len(self.ledger.list())
         with self.assertRaises(ExecutionGuardError):
             self.step(rejected)
         self.assertEqual(len(self.ledger.list()), count)
         with self.assertRaises(ExecutionGuardError):
             self.create(self.component(42))
+    def test_reviewer_pass_with_switched_exit1_receipt_is_contradicted_and_refuted(self) -> None:
+        base, switch = self.base.resolve(), self.base.resolve() / f"reviewer-test-failure-{uuid4().hex}"
+        script = base / "switched.py"; script.write_text(f"from pathlib import Path; raise SystemExit(1 if Path({str(switch)!r}).exists() else 0)\n")
+        self.tests = (TestCommand("value acceptance", (sys.executable, "-B", str(script))),)
+        integrated = self.step(self.create(self.component(42)))
+        qa = self.step(integrated, self.provider())
+        self.assertEqual((integrated.status, qa.status), (DeliveryStatus.INTEGRATED, DeliveryStatus.QA_PASSED))
+        switch.write_text("flip reviewer test to exit 1")
+        rejected = self.step(qa, self.provider(verdict="PASS"))
+        self.assertEqual(rejected.status, DeliveryStatus.REJECTED, rejected.detail)
+        report = json.loads(rejected.reports_json)["reviewer"]; assessment = report["epistemic_assessment"]
+        self.assertEqual((report["passed"], assessment["reported_state"], assessment["current_state"], assessment["verified_state"]),
+                         (False, "CONTRADICTED", "CONTRADICTED", "REFUTED"))
+        self.assertIn(f"provider:{report['provider_evidence_id']}", assessment["support_evidence_ids"])
+        test_id = f"tests:{report['tests_evidence_id']}"; self.assertIn(test_id, assessment["refutation_evidence_ids"])
+        self.assertIn(test_id, assessment["verified_refutation_ids"])
+        self.assertEqual(json.loads(gate_evidence(self.ledger, report["tests_evidence_id"]).payload_json)["tests"][0]["returncode"], 1)
+        self.assertEqual(self.deliveries.replay(rejected.spec.delivery_id), rejected)
 
     def test_findings_survive_revision_and_require_changed_source_plus_fresh_gates(self) -> None:
         rejected = self.step(self.create(self.component(41)))

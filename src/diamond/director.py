@@ -46,9 +46,12 @@ class DeterministicDirector:
         return directive
 
     def evaluate_outcome(self, directive: DirectorDirective, outcome: str) -> bool:
-        goals_match = any(goal.lower() in outcome.lower() or outcome.lower() in goal.lower()
-                         for goal in [directive.goal])
-        return goals_match if goals_match else True
+        """Text alignment only: normalized exact match of goal vs outcome.
+
+        This reports text alignment and is never verification or authority
+        for an outcome; use IndependentVerifier to validate outcomes.
+        """
+        return directive.goal.strip().casefold() == outcome.strip().casefold()
 
     def get_directives(self) -> tuple[DirectorDirective, ...]:
         return tuple(self._directives)

@@ -8,7 +8,6 @@ from uuid import uuid4
 
 from .errors import NotFoundError, StorageError, ValidationError
 from .paradox import ParadoxAssessment, ParadoxState, DeterministicParadoxEvaluator
-from .evidence import digest_text
 from .validation import canonical_json, command_id as validate_command_id, text, utc_now
 import json
 
@@ -47,7 +46,6 @@ class ParadoxStoreMixin:
         evaluator = self._get_evaluator()
         assessment = evaluator.evaluate_transition(entity_id, declared, observed)
 
-        evidence_digest = digest_text(canonical_json(assessment.observed_state))
         record = ParadoxRecord(
             evaluation_id=uuid4().hex,
             entity_id=entity_id,
@@ -55,7 +53,7 @@ class ParadoxStoreMixin:
             declared_state=assessment.declared_state,
             observed_state=assessment.observed_state,
             discrepancy_detail=assessment.discrepancy_detail,
-            evidence_digest=evidence_digest,
+            evidence_digest=assessment.evidence_digest,
             quarantine_triggered=assessment.quarantine_triggered,
             created_at=utc_now(),
             command_id=command_id,

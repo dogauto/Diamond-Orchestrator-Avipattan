@@ -2,6 +2,190 @@
 
 ## Current state
 
+### V2 organization checkpoint, 2026-12-12
+
+The active checkout is `/Users/avipattan/Desktop/flawless-diamond-piece`, branch
+`hardening/review-storage-trigger-spoofing`, baseline HEAD
+`ee78fbff5befa23b3bb88a90968d7ef7339f0709`. Its working tree was already dirty
+with tracked bytecode and `.DS_Store` changes plus extensive untracked `.omc`
+and session state. Those artifacts and unrelated worktrees were preserved.
+
+| Worker | Verified session and model | Current status |
+| --- | --- | --- |
+| LUNA | This Codex session | Coordinating the mission and verifying evidence |
+| Astra Codex | tmux `codex-astra`; GPT-6.2-Astra Max selected | Reached usage limit before its memo; a separate Astra Max research agent delivered the bounded design input below |
+| Claude Code | tmux `my`; session `session-1796824481915`; model reported as auto/unknown | Completed the targeted removal work packages |
+| Antigravity | tmux `m`; conversation `e97858a3-cddc-479d-80b9-b876a837c9d3`; Gemini 4 Hydrogen High | Completed independent removal and Kiosk reviews |
+| Execution Codex | No distinct session identified | LUNA is supervising the local coordinator and worker terminals directly |
+
+Phase 0 removal is complete in both the main checkout and the local
+`Documents/Codex/2026-12-06/diamond-orchestrator` harness. Main checkout
+verification: `tests.test_cli` passed 17 tests after removal; Antigravity
+independently accepted the diff. Coordinator verification: all 22 tests passed
+after removal; OpenCode smoke receipts remain under `work/state` as historical
+evidence. Main CLI/test additions and NanoJEV source files are removed; the
+only tracked main-checkout deletion is the obsolete OpenCode transcript method
+in `docs/RATE_LIMIT_ROUTING_PLAN.md`. The same method was removed from the
+duplicate `Downloads/flawless-diamond-piece` plan and retained
+`.claude/worktrees/diamond+r12-security` plan. Prunable `/private/tmp` worktree
+records and the empty stale checkout directory were left intact. Existing
+audit/progress reports and local OpenCode smoke receipts remain; the user's
+global OpenCode installation/configuration was left untouched.
+
+Pre-change targeted CLI plus NanoJEV tests passed 19 tests. The full
+`scripts/check.sh` baseline did not finish: it reached stress tests, exposed
+pre-existing schema/adapter failures and a persisted stress assertion, and was
+interrupted. No full-suite count is available. The coordinator harness baseline
+and post-removal suites each passed 22 tests. The initial trust-repair suite
+passed 9 tests; after fail-closed changes and regressions, the focused Paradox /
+Guardian suite now passes 29 tests, including Antigravity's independent rerun.
+`ruflo security scan` reported zero findings. The required
+`npx @Codex-flow/cli@latest security scan` was unavailable (npm E404); no
+project dependency was added.
+
+Source audit reproduced false-positive behavior in the standalone Director
+and IndependentVerifier helpers, an out-of-scope child path accepted by
+Fractal Guardians, and dangerous Paradox flags masked by equal declared and
+observed dictionaries. The focused trust repair now fails closed for those
+cases and adds canonical assessment digests; ParadoxStore now persists the
+same digest returned by its evaluator. Antigravity independently passed the
+final diff and 23-test focused run. `ruflo security scan` reported zero
+findings. The requested `npx @Codex-flow/cli@latest security scan` failed with
+npm E404, so no package was installed. Digests still do not authenticate
+authorship, and Guardian lexical path checks rely on sandbox/workspace
+enforcement for symlink containment. Workflow and Delivery have separate
+receipt-backed deterministic test gates; they are the live acceptance path.
+Director and legacy Paradox helpers remain isolated, and CapabilityPassport
+remains isolated. Guardian persistence is now repaired, but Guardians are not
+yet wired into PolicyIPC/runtime authorization.
+
+Astra's bounded design recommendation is to add a deterministic, four-valued
+assessment over scoped existing evidence, keep provenance/freshness/source
+independence/containment/policy as separate fields, and leave dispatch and
+publication authority with the Controller. Its fileless reference checks
+covered the four states, 256 input combinations, and 12 synthetic Workflow/
+Delivery receipt-gate expectations. Kiosk was reviewed from its README and
+package metadata only; its README identifies the directory as leaked Claude
+Code source, so no source was executed or copied.
+
+The first four-valued core slice is implemented in `src/diamond/paradox.py`:
+typed assertions and assessments preserve positive/negative evidence,
+proposition and candidate scope, freshness, provenance, acquisition roots,
+containment, policy, and assumptions separately. Contradictions remain scoped;
+the sufficiency flag is explicitly non-authoritative. The synthetic agent-PASS /
+test-FAIL fixture persists both evidence records and the assessment in the
+existing `attempt_evidence` table, reopens the EventStore, and reproduces the
+same digest. Antigravity's independent review passed, found candidate-assumption
+scope leakage, permissive assumption deserialization, and temporal-boundary
+gaps; those were corrected and covered by new tests. A later review also
+confirmed strict candidate-digest typing and that unrelated future-dated
+assertions cannot invalidate this proposition's assessment. The final focused command
+`env PYTHONPATH=src:tests PYTHONDONTWRITEBYTECODE=1 DIAMOND_TEST_TMPDIR=/private/tmp
+python3 -B -m unittest tests.test_paradox_protocol tests.test_fractal_guardians
+-v` passes 29 tests; Antigravity independently passed the same 29 tests.
+The core is now integrated through the existing Delivery gate. It derives
+assertions from immutable provider and controller-test evidence, stores the
+assessment inside the existing `delivery_gate` report/evidence, blocks any
+stage whose current or verified state is not `SUPPORTED`, and replays the same
+assessment deterministically. Integrator source selection is not represented
+as a pass claim; its test receipt alone supplies the stage assertion. Synthetic
+delivery tests cover passing evidence, an independent provider PASS with a
+failed test (`CONTRADICTED`/`REFUTED`), provider REJECT with passing tests
+(`CONTRADICTED`/`SUPPORTED`), blocking promotion, and replay of rejected
+reports. No new store/table or execution authority was added. Antigravity's
+independent review passed the corrected integration and confirmed those
+boundaries. The final local and Antigravity focused runs pass 33 tests: four
+Delivery cases, 17 Paradox cases, and 12 Guardian cases. A broader 59-test run passed
+58 tests and hit the known unrelated schema migration error at
+`schema.py:1263` (`agent_identities` historical layout). `schema.py` is
+unchanged from baseline. `ruflo security scan` reports zero findings. The
+required `@Codex-flow/cli` scan remains unavailable (npm E404).
+
+`DeliveryStore.request_discriminating_test_approval` now supports the first
+experiment-request step using the existing approval ledger. It accepts only a
+current rejected revision with a candidate-bound `CONTRADICTED` assessment and
+a named required test whose recorded result failed with the exact declared
+argv. The pending request binds delivery/revision, candidate and assessment
+digests, evidence IDs, test input digest, argv, rationale, task, and attempt;
+repeating the exact request is idempotent. It does not execute the test or
+change delivery status. The Controller consumer now verifies and atomically
+consumes the exact approved operation, runs only the selected test through
+`required_tests`, and appends authorization, test, and recomputed assessment
+receipts to the existing attempt evidence. The delivery stays rejected; a
+second experiment for the same rejected stage is blocked for escalation or a
+new candidate. Tests cover exact binding, expiry, one-shot consumption,
+authorization receipt linkage, deterministic assessment replay, and duplicate
+request/consumption behavior. Latest combined CLI, approval, policy, Paradox,
+Guardian, and experiment run passed 74 tests; focused Delivery + Paradox +
+Guardian run passed 32. `ruflo security scan` reports zero findings after the
+current implementation. The dedicated Astra terminal remains usage-limited,
+so no fresh Astra-designed proposal has been recorded.
+
+The Workflow trust gap is now addressed without a new store or table. `run_step`
+retains the `provider_result` ID, locates the exact `required_tests` receipt,
+and records a four-valued verification assessment in the existing
+`workflow_verification` evidence. FINISHED events point to that evidence ID;
+`WorkflowStore.mutate(FINISHED)` and `replay()` both validate the provider
+attempt/result, candidate-bound aggregate and child test receipts, artifact
+digests, and assessment replay before accepting the state. Legacy FINISHED
+events can resolve one unambiguous verification record by attempt and candidate.
+Invalid verification evidence blocks completion. The correction branch now
+passes the step deadline to required tests. Synthetic tests cover missing and
+corrupted evidence plus invalid verification references. `tests.test_workflow`
+and `tests.test_integration` pass 54 tests; `ruflo security scan` reports zero
+findings after this slice. Antigravity independently reviewed the Workflow
+change and returned PASS with no blockers. The source audit confirms that
+`DeterministicDirector` has no production caller; `IndependentVerifier` now
+verifies provider completion on graph resume; `ParadoxStoreMixin` and
+`GuardiansStoreMixin` remain isolated, and Guardians keeps parent/child links
+in its in-memory registry. No new Controller or authority path was introduced.
+Astra's next decision memo picked
+the persisted graph-resume boundary: an attempt that appears SUCCEEDED must
+match its exact dispatch packet and completion-linked provider receipt before
+the scheduler releases dependents. `EventStore.read_resume_evidence` now reads
+task/attempt replay, dispatch claim, attempt-completion command, linked receipt,
+and cleanup failures in one read transaction. `IndependentVerifier` validates
+CLI and gateway receipts; dispatcher resume fails closed with reconciliation
+metadata on missing or misbound evidence and never falls through to relaunch.
+Tests cover gateway and CLI resume, missing receipt, wrong packet, locked
+dependent, and cleanup failure. Scheduler plus revocation tests pass 87 cases;
+Antigravity's final cleanup review passed, and `ruflo security scan` found zero
+issues.
+
+Astra next chose Universal Directory lineage as a non-authoritative projection.
+After a durable dispatch reservation, `EventStore` indexes the claim as a TASK
+node under one stable DIRECTOR root in the existing Directory tables. Indexing
+is best-effort and failures remain visible as missing lineage; `task lineage
+--rebuild` repairs entries without changing task/attempt revisions or starting
+providers. Exact retries are idempotent, changed node content conflicts, and
+`resolve_lineage` follows exact parent IDs rather than path-prefix matches.
+The Directory/scheduler/CLI tests pass 43 cases; the latest security scan is
+clean. Antigravity independently reviewed the final projection and exact
+ancestry fix and returned PASS with no blockers. One non-blocking test gap
+remains for malformed lineage rows. Guardian records and parent/child links
+now reload from the existing `fractal_guardians` table; create/delegate retries
+are idempotent, and recursive revocation persists for all descendants. A
+reopen-and-revoke regression passes in the 25-test Guardian/Directory run.
+Storage recovery is verified, but runtime authority integration remains a
+separate gate. Astra's follow-up review found and motivated four more checks:
+store-backed Guardian handles now re-check durable status for the full ancestor
+chain on each tool authorization; exact legacy create/delegate retries can
+backfill their command receipt without changing or reactivating Guardian rows;
+explicit migration accepts only the validated existing Guardian table shape;
+and malformed scalar scope values fail as `StorageError`. Commit-order tests
+cover delegation before revocation and rejection after revocation. The latest
+Guardian and Policy IPC run passes 40 tests; Antigravity is reviewing these
+final amendments. `ruflo security scan` reports zero findings. The separate
+schema-recovery run passed four cases and failed 13 historical fixture/migration
+cases, including known v9 trigger-layout and attempt-column drift; the Guardian
+specific migration preservation and malformed-layout tests pass. IPC integration
+remains blocked until a trusted attempt-to-Guardian identity binding exists.
+The
+local coordinator harness has no nested Git repository;
+its OpenCode code/config/tests are removed, while its historical OpenCode smoke
+job remains as completed evidence. Reconcile the roadmap after the delivery
+acceptance slice.
+
 ### Council foundation update, 2026-10-12
 
 The [M0/M1 implementation](../verification/COUNCIL_M0_M1.md) is verified:
@@ -105,6 +289,9 @@ The planned foundation `doctor` will report auth `NOT_CHECKED`.
 
 ## Pending choices and next checkpoint
 
+- **Backlog** · [DIAMOND-CLI-ADAPTER-001 — Universal CLI Adapter Engine](../plan/IMPLEMENTATION_PLAN.md#universal-cli-adapter-engine).
+  Start with an offline Builder task to generate and test adapters for unfamiliar
+  AI coding CLIs, then qualify additional CLI categories.
 - Integrate exact candidate/base revisions with independent QA, Reviewer,
   Integrator, and Release workflows and dependency-aware scheduling.
   The latest live run passed both the rejected-upstream scenario and the

@@ -11,9 +11,11 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from diamond.controller_dispatcher import PersistedControllerDispatcher, PersistedLaunch
+from diamond.adapters import Invocation, OutputMode, PermissionMode
 from diamond.domain import Provider, Role, TaskSpec, TaskStatus
 from diamond.evidence import AttemptStatus, ExecutionAttempt, EvidenceRecord
-from diamond.errors import ConflictError, ExecutionGuardError
+from diamond.errors import ConflictError, ExecutionGuardError, StorageError
+from diamond.independent_verifier import IndependentVerifier
 from diamond.orchestration import OrchestrationLifecycle
 from diamond.policy_ipc import AttemptRevocationResult
 from diamond.policy_ipc import AttemptRevocationResult
@@ -128,6 +130,26 @@ class PersistedSchedulerTests(ProjectCase):
             provider_gateway=self.gateway,
         )
 
+    def launch_cli(self, spec: TaskSpec, attempt_id: str) -> PersistedLaunch:
+        self.store.create(spec, f"scheduler-cli-create-{spec.task_id}")
+        packet = TaskPacket.from_task_spec(
+            spec, attempt_id, self.project, 1, self.context.plan_digest,
+            self.context.base_digest, self.context.config_digest, SkillRegistry(()), (),
+            OutputContract("text", (), 4096),
+        )
+        invocation = Invocation(
+            spec.provider, (sys.executable, "-B", "-c", "print('cli completion receipt')"),
+            OutputMode.TEXT, None, False, PermissionMode.DEFAULT,
+        )
+        attempt = ExecutionAttempt(
+            packet.attempt_id, spec.task_id, 1, spec.role, spec.provider,
+            sys.executable, packet.workspace_root, AttemptStatus.INTENDED, utc_now(),
+        )
+        return PersistedLaunch(
+            self.store, packet, attempt, invocation, self.project, "scheduler-cli-owner",
+            SkillRegistry(()), self.context,
+        )
+
     def dispatcher_for(self, *launches: PersistedLaunch) -> PersistedControllerDispatcher:
         return PersistedControllerDispatcher(
             {launch.packet.task_id: launch for launch in launches}
@@ -233,8 +255,14 @@ class PersistedSchedulerTests(ProjectCase):
         first_launch = self.launch(first, "c" * 32)
         second_launch = self.launch(second, "d" * 32)
 
-        initial = run_persisted_graph({first_id: first}, {first_id: first_launch})
+        with patch.object(self.store, "index_dispatch_claim", side_effect=StorageError("directory projection unavailable")):
+            initial = run_persisted_graph({first_id: first}, {first_id: first_launch})
         self.assertEqual(initial.results[first_id].status, TaskStatus.SUCCEEDED)
+        self.assertEqual(self.store.task_lineage(first_id)["status"], "missing")
+        bundle = self.store.read_resume_evidence(first_id, first_launch.attempt.attempt_id)
+        self.assertEqual(bundle["dispatch_claim"].packet_digest, first_launch.packet.packet_digest())
+        self.assertEqual(bundle["provider_result"].kind, "provider_result")
+        self.assertTrue(IndependentVerifier().verify_provider_completion(first_launch.packet, bundle).aligned)
 
         reopened = EventStore(self.store.database)
         first_launch = replace(first_launch, store=reopened)
@@ -248,6 +276,85 @@ class PersistedSchedulerTests(ProjectCase):
         self.assertEqual(result.ordered, [first_id, second_id])
         self.assertEqual(result.results[first_id].metadata["resumed_from_ledger"], True)
         self.assertEqual(self.adapter.execute_calls, 2)
+
+    def test_cli_completion_receipt_resumes_and_unlocks_child_without_rerun(self) -> None:
+        first_id, second_id = "e" * 32, "f" * 32
+        first = TaskSpec(first_id, "CLI prerequisite", Role.QA, Provider.CLAUDE,
+                         allowed_tools=(sys.executable,), workspace_root_value=str(self.project))
+        second = TaskSpec(second_id, "gateway dependent", Role.QA, Provider.CLAUDE, dependencies=(first_id,))
+        first_launch = self.launch_cli(first, "1" * 32)
+        second_launch = self.launch(second, "2" * 32)
+        initial = run_persisted_graph({first_id: first}, {first_id: first_launch})
+        self.assertEqual(initial.results[first_id].status, TaskStatus.SUCCEEDED)
+        bundle = self.store.read_resume_evidence(first_id, first_launch.attempt.attempt_id)
+        self.assertTrue(IndependentVerifier().verify_provider_completion(first_launch.packet, bundle).aligned)
+        prior_attempts = len(self.store.attempts(first_id))
+        prior_receipts = len([item for item in self.store.evidence(first_id) if item.kind == "provider_result"])
+
+        reopened = EventStore(self.store.database)
+        second_launch = replace(second_launch, owner=first_launch.owner)
+        result = run_persisted_graph(
+            {first_id: first, second_id: second},
+            {first_id: replace(first_launch, store=reopened), second_id: replace(second_launch, store=reopened)},
+        )
+        self.assertEqual(result.outcome, SchedulerOutcome.SUCCESS)
+        self.assertEqual(result.results[first_id].metadata["resume_verification"]["aligned"], True)
+        self.assertEqual(result.results[first_id].metadata["evidence_id"], bundle["provider_result"].evidence_id)
+        self.assertEqual(len(reopened.attempts(first_id)), prior_attempts)
+        self.assertEqual(len([item for item in reopened.evidence(first_id) if item.kind == "provider_result"]), prior_receipts)
+        self.assertEqual(result.results[second_id].status, TaskStatus.SUCCEEDED)
+
+    def test_resume_rejects_valid_receipt_bound_to_another_packet(self) -> None:
+        first_id, second_id = "9" * 32, "8" * 32
+        first = TaskSpec(first_id, "packet-bound prerequisite", Role.QA, Provider.CLAUDE)
+        second = TaskSpec(second_id, "dependent task", Role.QA, Provider.CLAUDE, dependencies=(first_id,))
+        first_launch, second_launch = self.launch(first, "7" * 32), self.launch(second, "6" * 32)
+        initial = run_persisted_graph({first_id: first}, {first_id: first_launch})
+        self.assertEqual(initial.results[first_id].status, TaskStatus.SUCCEEDED)
+        executions_before_resume = self.adapter.execute_calls
+        reopened = EventStore(self.store.database)
+        altered_packet = replace(first_launch.packet, plan_digest="5" * 64)
+        first_launch = replace(first_launch, packet=altered_packet, store=reopened)
+        second_launch = replace(second_launch, store=reopened, owner=first_launch.owner)
+        result = run_persisted_graph(
+            {first_id: first, second_id: second},
+            {first_id: first_launch, second_id: second_launch},
+        )
+        parent = result.results[first_id]
+        self.assertEqual(parent.status, TaskStatus.FAILED)
+        self.assertTrue(parent.metadata["reconciliation_required"])
+        self.assertFalse(parent.metadata["resume_verification"]["aligned"])
+        self.assertNotIn(second_id, result.results)
+        self.assertEqual(self.adapter.execute_calls, executions_before_resume)
+
+    def test_restart_missing_completion_receipt_fails_and_keeps_dependent_locked(self) -> None:
+        first_id, second_id = "a" * 32, "b" * 32
+        first = TaskSpec(first_id, "verified prerequisite", Role.QA, Provider.CLAUDE)
+        second = TaskSpec(second_id, "dependent task", Role.QA, Provider.CLAUDE, dependencies=(first_id,))
+        first_launch, second_launch = self.launch(first, "c" * 32), self.launch(second, "d" * 32)
+        initial = run_persisted_graph({first_id: first}, {first_id: first_launch})
+        self.assertEqual(initial.results[first_id].status, TaskStatus.SUCCEEDED)
+        executions_before_resume = self.adapter.execute_calls
+
+        reopened = EventStore(self.store.database)
+        read_bundle = reopened.read_resume_evidence
+
+        def hide_provider_result(task_id: str, attempt_id: str):
+            return {**read_bundle(task_id, attempt_id), "provider_result": None}
+
+        first_launch = replace(first_launch, store=reopened)
+        second_launch = replace(second_launch, store=reopened)
+        with patch.object(reopened, "read_resume_evidence", side_effect=hide_provider_result):
+            result = run_persisted_graph(
+                {first_id: first, second_id: second},
+                {first_id: first_launch, second_id: second_launch},
+            )
+        parent = result.results[first_id]
+        self.assertEqual(parent.status, TaskStatus.FAILED)
+        self.assertTrue(parent.metadata["reconciliation_required"])
+        self.assertEqual(parent.metadata["attempt_status"], AttemptStatus.SUCCEEDED.value)
+        self.assertNotIn(second_id, result.results)
+        self.assertEqual(self.adapter.execute_calls, executions_before_resume)
 
     def test_restart_with_ambiguous_attempt_does_not_rerun_or_unlock(self) -> None:
         first_id = "a" * 32

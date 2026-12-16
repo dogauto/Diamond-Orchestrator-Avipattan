@@ -17,7 +17,7 @@ from diamond.store import EventStore
 from diamond.validation import canonical_json
 from diamond.workflow import run_step
 from diamond.workflow_contracts import TestCommand, WorkflowSpec, WorkflowStatus
-from diamond.workflow_store import WorkflowStore
+from diamond.workflow_store import WorkflowStore, reduce_event
 from diamond.workspace import apply_response, workspace_manifest
 from support import ProjectCase, TASK_ID
 
@@ -101,6 +101,34 @@ required_capabilities = []
         self.assertTrue(tests["passed"])
         self.assertEqual(tests["tests"][0]["returncode"], 0)
         self.assertEqual(tests["candidate_digest"], digest_text(result.manifest_json))
+        verification = next(item for item in records if item.kind == "workflow_verification")
+        verification_payload = json.loads(verification.payload_json)
+        self.assertEqual(verification_payload["tests_evidence_id"], next(
+            item.evidence_id for item in records if item.kind == "required_tests"))
+        self.assertTrue(verification_payload["provider_evidence_id"])
+        self.assertEqual(verification_payload["epistemic_assessment"]["current_state"], "SUPPORTED")
+        finish = next(item for item in self.workflows.events(TASK_ID) if item["event_type"] == "FINISHED")
+        self.assertEqual(finish["payload"]["verification_evidence_id"], verification.evidence_id)
+
+    def test_finished_replay_rejects_a_wrong_verification_evidence_reference(self) -> None:
+        created = self.workflows.create(self.spec, "wrong-verification-reference-create")
+        snapshot = self.step(created, self.provider(("def value(): return 42\n", "")))
+        events = self.workflows.events(TASK_ID)
+        current = None
+        for event in events[:-1]:
+            current = reduce_event(current, event["event_type"], event["payload"], event["timestamp"])
+        finish = next(item for item in events if item["event_type"] == "FINISHED")
+        provider_id = next(item.evidence_id for item in self.ledger.evidence(snapshot.active_task_id)
+                           if item.kind == "provider_result")
+        with self.ledger._connection(write=False) as connection:
+            legacy_payload = dict(finish["payload"])
+            legacy_payload.pop("verification_evidence_id")
+            self.workflows._verify_finished_evidence(connection, current, legacy_payload)
+            for bad_id in (provider_id, None):
+                with self.subTest(bad_verification_id=bad_id), self.assertRaises(StorageError):
+                    forged = {**finish["payload"], "verification_evidence_id": bad_id}
+                    self.workflows._verify_finished_evidence(connection, current, forged)
+        self.assertEqual(self.workflows.replay(TASK_ID), snapshot)
 
     def test_per_attempt_deadline_is_forwarded_and_timeout_cannot_publish(self) -> None:
         snapshot = self.workflows.create(replace(self.spec, timeout_seconds=5), "deadline-create")

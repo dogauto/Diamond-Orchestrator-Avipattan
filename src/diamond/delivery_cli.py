@@ -7,9 +7,10 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from .config import DiamondConfig
-from .delivery import run_stage
+from .delivery import run_discriminating_experiment, run_stage
 from .delivery_contracts import DeliverySpec, DeliveryStatus, ROLES, next_role
 from .delivery_store import DeliveryStore
+from .domain import Role
 from .diagnostics import probe_version
 from .errors import ValidationError
 from .integration import capture_components
@@ -18,6 +19,52 @@ from .validation import canonical_json
 from .workflow_cli import protect_inputs
 from .workflow_contracts import TestCommand
 from .workspace import workspace_manifest
+
+
+def register_commands(root_commands) -> None:
+    deliveries = root_commands.add_parser("delivery", help="candidate-bound integration, independent QA/review and scoped release audit")
+    commands = deliveries.add_subparsers(dest="delivery_command", required=True)
+    create = commands.add_parser("create")
+    create.add_argument("--objective", required=True)
+    create.add_argument("--workspace", required=True)
+    create.add_argument("--component", action="append", required=True, help="verified workflow_id:revision")
+    create.add_argument("--test", action="append", required=True, help="trusted TestCommand JSON")
+    create.add_argument("--requirements", required=True, help="JSON requirement ID to description/tests mapping")
+    create.add_argument("--supersedes", help="inherit findings from the latest rejected/stale delivery")
+    create.add_argument("--delivery-id")
+    create.add_argument("--command-id", required=True)
+    listing = commands.add_parser("list")
+    readers = []
+    for name in ("show", "validate", "certificate", "status"):
+        reading = commands.add_parser(name)
+        reading.add_argument("delivery_id")
+        readers.append(reading)
+    stages = []
+    for name in ("step", "run", "resume"):
+        stage = commands.add_parser(name, help="invoke one bounded, explicitly routed delivery stage")
+        stage.add_argument("delivery_id")
+        stage.add_argument("--expected-revision", type=int, required=True)
+        stages.append(stage)
+    reconcile = commands.add_parser("reconcile", help="quarantine an interrupted delivery; retain ownership")
+    reconcile.add_argument("delivery_id")
+    reconcile.add_argument("--expected-revision", type=int, required=True)
+    reconcile.add_argument("--reason", required=True)
+    experiment = commands.add_parser("experiment", help="request and run a separately approved discriminating test")
+    actions = experiment.add_subparsers(dest="experiment_command", required=True)
+    request = actions.add_parser("request", help="create a pending exact-test approval request")
+    request.add_argument("delivery_id")
+    request.add_argument("--expected-revision", type=int, required=True)
+    request.add_argument("--stage", choices=("qa", "reviewer", "release"), required=True)
+    request.add_argument("--test-name", required=True)
+    request.add_argument("--rationale", required=True)
+    request.add_argument("--command-id", required=True)
+    run_experiment = actions.add_parser("run", help="consume an approved request and run its exact declared test")
+    run_experiment.add_argument("delivery_id")
+    run_experiment.add_argument("--expected-revision", type=int, required=True)
+    run_experiment.add_argument("--approval-id", required=True)
+    run_experiment.add_argument("--command-id", required=True)
+    for action in (create, listing, *readers, *stages, reconcile, request, run_experiment):
+        action.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
 
 def delivery_command(args: argparse.Namespace, config_path: Path, config: DiamondConfig,
@@ -49,6 +96,15 @@ def delivery_command(args: argparse.Namespace, config_path: Path, config: Diamon
         return {"delivery": current.to_dict()}, 0 if current.status is DeliveryStatus.ACCEPTED else 1
     if args.delivery_command == "certificate":
         return {"certificate": deliveries.certificate(args.delivery_id, digest)}, 0
+    if args.delivery_command == "experiment":
+        if args.experiment_command == "request":
+            approval = deliveries.request_discriminating_test_approval(
+                args.delivery_id, args.expected_revision, Role(args.stage), args.test_name,
+                args.rationale, args.command_id)
+            return {"approval": approval}, 0
+        result = asyncio.run(run_discriminating_experiment(
+            ledger, args.delivery_id, args.expected_revision, args.approval_id, args.command_id))
+        return {"experiment": result}, 0 if result["result"]["passed"] else 1
     current = deliveries.get(args.delivery_id)
     if args.delivery_command == "reconcile":
         if current.revision != args.expected_revision:

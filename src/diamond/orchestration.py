@@ -157,18 +157,28 @@ class DeclarativeLaunch:
     provider_id: str
     adapter_id: str
     accepted_packet_id: str
+    guardian_approval_id: str | None = None
 
     @classmethod
     def from_dict(cls, value: object) -> "DeclarativeLaunch":
         if not isinstance(value, dict):
             raise ValidationError("launch entries must be objects")
         expected = {"task_id", "provider_id", "adapter_id", "accepted_packet_id"}
-        data = dict(exact_keys(value, expected, "launch entry"))
+        if "guardian_approval_id" in value:
+            data = dict(exact_keys(value, expected | {"guardian_approval_id"}, "launch entry"))
+            guard_ref = data["guardian_approval_id"]
+            if guard_ref is None or not isinstance(guard_ref, str) or not guard_ref.strip():
+                raise ValidationError("guardian_approval_id must be a non-empty string when present")
+            guard_ref = command_id(guard_ref)
+        else:
+            data = dict(exact_keys(value, expected, "launch entry"))
+            guard_ref = None
         return cls(
             text(data["task_id"], "launch task_id", 64),
             text(data["provider_id"], "launch provider_id", 64),
             text(data["adapter_id"], "launch adapter_id", 256),
             command_id(data["accepted_packet_id"]),
+            guard_ref,
         )
 
 
@@ -926,6 +936,136 @@ def _resolve_or_create_session(store: EventStore, agent: AgentIdentity, packet: 
         raise ExecutionGuardError(f"failed to establish durable agent session: {exc}") from exc
 
 
+def setup_deferred_attempt_runtime(
+    store: EventStore,
+    packet: TaskPacket,
+    attempt: ExecutionAttempt,
+    lifecycle: OrchestrationLifecycle,
+) -> tuple[str, str, Path, Path, str, str | None]:
+    """Create agent identity, session, and per-attempt IPC context after reserve succeeds."""
+    if lifecycle.ipc_context is None:
+        raise ValidationError("deferred scoped launch requires initialized lifecycle with IPC context")
+    task_id = packet.task_id
+    agent = _resolve_or_register_agent(store, packet, command_prefix=f"orchestrate:{task_id}")
+    session = _resolve_or_create_session(
+        store, agent, packet, command_prefix=f"orchestrate:{task_id}:{attempt.attempt_id[:16]}"
+    )
+    config_dir = agent_config_dir(store.database.parent, agent.agent_id, attempt_id=attempt.attempt_id)
+    from .policy_ipc import PolicyIPCServerContext
+    bootstrap_socket = lifecycle.ipc_context.ipc_socket_path
+    attempt_socket_path = bootstrap_socket.with_name(
+        f"{bootstrap_socket.stem}-{attempt.attempt_id[:16]}{bootstrap_socket.suffix}"
+    )
+    attempt_ipc = PolicyIPCServerContext(
+        socket_path=attempt_socket_path,
+        store=store,
+        agent_id=agent.agent_id,
+        task_id=packet.task_id,
+        attempt_id=attempt.attempt_id,
+        command_prefix=f"orchestrate:{task_id}",
+        session_id=session.session_id,
+    )
+    attempt_ipc.start()
+    try:
+        lifecycle.register_attempt(attempt.attempt_id, attempt_ipc)
+    except Exception:
+        try:
+            attempt_ipc.stop()
+        except Exception:
+            pass
+        raise
+    return (
+        agent.agent_id,
+        session.session_id,
+        config_dir,
+        attempt_ipc.ipc_socket_path,
+        attempt_ipc.ipc_capability,
+        session.provider_session_id,
+    )
+
+
+def _preflight_launch_graph(
+    store: EventStore,
+    tasks: Mapping[str, TaskSpec],
+    descriptors: Mapping[str, DeclarativeLaunch],
+    *,
+    is_synthetic_test: bool = False,
+    check_exclusive: bool = False,
+) -> None:
+    """Validate the whole DeclarativeLaunch graph read-only before recovery,
+    runtime construction, or any per-attempt identity/session/IPC setup."""
+    if set(tasks) != set(descriptors):
+        raise ValidationError("task and launch IDs must match")
+    if not descriptors:
+        return
+    if not store._database_present():
+        raise ExecutionGuardError("cannot execute declarative graph: persistent ledger is unavailable")
+    from .errors import ConflictError
+    from .guardian_assignment import audit_scoped_assignment, preflight_scoped_launch
+    now = utc_now()
+    with store._connection(write=False) as connection:
+        for task_id, descriptor in descriptors.items():
+            validate_task_id(task_id)
+            spec = tasks[task_id]
+            accepted_row = connection.execute(
+                "SELECT * FROM accepted_packets WHERE accepted_packet_id=?",
+                (descriptor.accepted_packet_id,),
+            ).fetchone()
+            if accepted_row is None:
+                raise ExecutionGuardError(
+                    f"launch references a missing accepted packet {descriptor.accepted_packet_id}"
+                )
+            accepted = store._decode_accepted_packet(accepted_row)
+            packet = TaskPacket.from_dict(accepted.to_dict()["packet"])
+            if packet.task_id != task_id:
+                raise ValidationError("launch accepted packet does not match task_id")
+            if packet.provider_id != descriptor.provider_id or packet.adapter_id != descriptor.adapter_id:
+                raise ValidationError("launch provider binding does not match accepted packet")
+            if check_exclusive and not is_synthetic_test:
+                if descriptor.provider_id != Provider.FREELLMAPI.value or packet.provider is not Provider.FREELLMAPI:
+                    raise ExecutionGuardError(
+                        f"exclusive provider violation: provider {descriptor.provider_id!r} is not permitted; only freellmapi is bound"
+                    )
+                if descriptor.adapter_id != "claude-code" or packet.adapter_id != "claude-code":
+                    raise ExecutionGuardError(
+                        f"exclusive adapter violation: adapter {descriptor.adapter_id!r} is not permitted; only claude-code is bound"
+                    )
+            if (packet.objective, packet.role, packet.provider) != (spec.objective, spec.role, spec.provider):
+                raise ValidationError("launch accepted packet does not match task specification")
+            meta_row = connection.execute(
+                "SELECT * FROM provider_metadata WHERE provider_id=?",
+                (descriptor.provider_id,),
+            ).fetchone()
+            if meta_row is None:
+                raise ExecutionGuardError("launch requires registered provider metadata")
+            metadata = store._decode_provider_metadata(meta_row)
+            if metadata.adapter_id != descriptor.adapter_id:
+                raise ValidationError("launch adapter does not match persisted provider metadata")
+            if metadata.authorization_status != "authorized" or metadata.state != "execution_authorized":
+                raise ExecutionGuardError("provider execution authorization was revoked")
+            if descriptor.guardian_approval_id is not None:
+                preflight_scoped_launch(store, connection, descriptor, now=now)
+            else:
+                has_attempt = connection.execute(
+                    "SELECT 1 FROM attempts WHERE attempt_id=?", (packet.attempt_id,)
+                ).fetchone()
+                if has_attempt is not None:
+                    audit_scoped_assignment(connection, packet.attempt_id, task_id, None)
+                else:
+                    stray = connection.execute(
+                        """SELECT 1 FROM dispatch_claims
+                           WHERE task_id=? AND json_extract(request_json, '$.guardian_approval_id') IS NOT NULL
+                           UNION
+                           SELECT 1 FROM attempt_evidence e JOIN attempts a ON a.attempt_id=e.attempt_id
+                           WHERE a.task_id=? AND e.kind='guardian_assignment'""",
+                        (task_id, task_id),
+                    ).fetchone()
+                    if stray is not None:
+                        raise ConflictError(
+                            "task has a scoped dispatch claim or stray Guardian receipt; unscoped launch is forbidden"
+                        )
+
+
 def _trusted_launches(
     tasks: Mapping[str, TaskSpec],
     descriptors: Mapping[str, DeclarativeLaunch],
@@ -940,6 +1080,7 @@ def _trusted_launches(
         raise ValidationError("trusted launch requires initialized lifecycle with IPC context")
     launches: dict[str, PersistedLaunch] = {}
     is_synthetic_test = _allow_synthetic_test or getattr(runtime, "_allow_synthetic_test", False)
+    _preflight_launch_graph(store, tasks, descriptors, is_synthetic_test=is_synthetic_test, check_exclusive=True)
     for task_id, descriptor in descriptors.items():
         validate_task_id(task_id)
         if task_id not in tasks:
@@ -982,6 +1123,29 @@ def _trusted_launches(
             spec.provider,
         ):
             raise ValidationError("launch accepted packet does not match task specification")
+
+        if descriptor.guardian_approval_id is not None:
+            # Scoped launches defer agent/session/IPC creation until after
+            # dispatch.reserve succeeds inside run_persisted().
+            launches[task_id] = PersistedLaunch(
+                store=store,
+                packet=packet,
+                attempt=attempt,
+                invocation=None,
+                cwd=Path(packet.workspace_root),
+                owner=owner,
+                registry=runtime.skill_registry,
+                context=_runtime_context(packet),
+                available_capabilities=runtime.available_capabilities,
+                timeout_seconds=packet.timeout_seconds,
+                output_limit=packet.output_contract.max_bytes,
+                output_artifacts=(),
+                max_workers=max_workers,
+                provider_gateway=runtime.gateway,
+                lifecycle=runtime.lifecycle,
+                guardian_approval_id=descriptor.guardian_approval_id,
+            )
+            continue
 
         # Resolve persistent agent identity and session for this task execution
         agent = _resolve_or_register_agent(store, packet, command_prefix=f"orchestrate:{task_id}")
@@ -1038,6 +1202,7 @@ def _trusted_launches(
             ipc_socket_path=attempt_ipc.ipc_socket_path,
             ipc_capability=attempt_ipc.ipc_capability,
             continuation_session_id=session.provider_session_id,
+            guardian_approval_id=descriptor.guardian_approval_id,
         )
     return launches
 
@@ -1064,6 +1229,13 @@ def run_declarative_graph(
     if set(task_map) != set(descriptor_map):
         raise ValidationError("task and launch IDs must match")
     bounded_int(max_workers, "max_workers", 1, 64)
+    _preflight_launch_graph(
+        store,
+        task_map,
+        descriptor_map,
+        is_synthetic_test=getattr(runtime, "_allow_synthetic_test", False),
+        check_exclusive=True,
+    )
     launches = _trusted_launches(task_map, descriptor_map, store, runtime, owner, max_workers)
     try:
         result = run_persisted_graph(
@@ -1128,6 +1300,7 @@ def orchestrate_command(args: Any, config_path: Path, config: DiamondConfig) -> 
     bounded_int(limit, "concurrency_limit", 1, 64)
     owner = args.owner or f"cli:orchestrate:{paths.project.name}"
     with project_owner(paths.project, paths.state):
+        _preflight_launch_graph(store, tasks, descriptors, check_exclusive=False)
         recover_on_startup(store, "orchestrate startup")
         runtime = build_trusted_runtime(store, paths.project, config)
         result = run_declarative_graph(

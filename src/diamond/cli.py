@@ -82,6 +82,8 @@ def parser() -> argparse.ArgumentParser:
     evidence.add_argument("task_id")
     claims = task_commands.add_parser("claims")
     claims.add_argument("task_id")
+    from .directory_cli import register_task_lineage_command
+    register_task_lineage_command(task_commands)
     recover = task_commands.add_parser("recover")
     recover.add_argument("--command-id", required=True)
     recover.add_argument("--reason")
@@ -123,37 +125,8 @@ def parser() -> argparse.ArgumentParser:
     workflow_reconcile.add_argument("workflow_id")
     workflow_reconcile.add_argument("--expected-revision", type=int, required=True)
     workflow_reconcile.add_argument("--reason", required=True)
-    deliveries = commands.add_parser("delivery", help="candidate-bound integration, independent QA/review and scoped release audit")
-    delivery_commands = deliveries.add_subparsers(dest="delivery_command", required=True)
-    delivery_create = delivery_commands.add_parser("create")
-    delivery_create.add_argument("--objective", required=True)
-    delivery_create.add_argument("--workspace", required=True)
-    delivery_create.add_argument("--component", action="append", required=True, help="verified workflow_id:revision")
-    delivery_create.add_argument("--test", action="append", required=True, help="trusted TestCommand JSON")
-    delivery_create.add_argument("--requirements", required=True, help="JSON requirement ID to description/tests mapping")
-    delivery_create.add_argument("--supersedes", help="inherit findings from the latest rejected/stale delivery")
-    delivery_create.add_argument("--delivery-id")
-    delivery_create.add_argument("--command-id", required=True)
-    delivery_list = delivery_commands.add_parser("list")
-    delivery_reads = []
-    for name in ("show", "validate", "certificate"):
-        reading = delivery_commands.add_parser(name)
-        reading.add_argument("delivery_id")
-        delivery_reads.append(reading)
-    delivery_status = delivery_commands.add_parser("status", help="machine-readable alias for show")
-    delivery_status.add_argument("delivery_id")
-    delivery_step = delivery_commands.add_parser("step", help="invoke exactly one explicitly routed ready stage")
-    delivery_step.add_argument("delivery_id")
-    delivery_step.add_argument("--expected-revision", type=int, required=True)
-    for name in ("run", "resume"):
-        command = delivery_commands.add_parser(name, help="invoke one bounded delivery stage")
-        command.add_argument("delivery_id")
-        command.add_argument("--expected-revision", type=int, required=True)
-        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    delivery_reconcile = delivery_commands.add_parser("reconcile", help="quarantine an interrupted delivery; retain ownership")
-    delivery_reconcile.add_argument("delivery_id")
-    delivery_reconcile.add_argument("--expected-revision", type=int, required=True)
-    delivery_reconcile.add_argument("--reason", required=True)
+    from .delivery_cli import register_commands
+    register_commands(commands)
     mcp = commands.add_parser("mcp", help="serve the controller through the MCP stdio transport")
     mcp.add_argument("--stdio", action="store_true", help="serve newline-delimited JSON-RPC over stdin/stdout")
     improvements = commands.add_parser("self-improve", help="gated, evidence-backed orchestrator improvement")
@@ -259,7 +232,6 @@ def parser() -> argparse.ArgumentParser:
     profile_outcome.add_argument("--command-id", required=True)
     for command in (validate, diagnostic, smoke, backup, create, listing, show, events, attempts, evidence, claims, reconcile,
                      workflow_create, workflow_list, workflow_show, workflow_status, workflow_events, workflow_step, workflow_reconcile,
-                     delivery_create, delivery_list, delivery_step, delivery_reconcile, delivery_status, *delivery_reads,
                      route_explain, route_commands.choices["status"],
                      project_commands.choices["status"], improvement_create, improvement_run, improvement_status, improvement_events,
                      improvement_rollback, improvement_review, improvement_publish, improvement_reconcile, improvement_cancel,
@@ -269,7 +241,6 @@ def parser() -> argparse.ArgumentParser:
     for command in (profile_preview, profile_trial, profile_template, profile_register, profile_list, profile_show,
                     profile_cancel, profile_assign, profile_outcome):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-
     approvals = commands.add_parser("approvals", help="persistent human approval state for ASK decisions")
     approval_commands = approvals.add_subparsers(dest="approval_command", required=True)
     approval_list = approval_commands.add_parser("list", help="list approval requests")
@@ -296,7 +267,6 @@ def parser() -> argparse.ArgumentParser:
     from .learning_cli import add_learning_commands
     add_learning_commands(commands)
     return root
-
 
 def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     paths = resolve_paths(args.project, args.config, args.state_dir)
@@ -448,6 +418,8 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         return {"evidence": [record.to_dict() for record in store.evidence(args.task_id)]}, 0
     if args.task_command == "claims":
         return {"claims": [claim.to_dict() for claim in store.dispatch_claims(args.task_id)]}, 0
+    if args.task_command == "lineage":
+        return {"lineage": store.task_lineage(args.task_id, rebuild=args.rebuild)}, 0
     if args.task_command == "recover":
         assert config is not None
         return {"recovered": [snapshot.to_dict() for snapshot in store.recover_interrupted_tasks(args.command_id, args.reason)]}, 0
@@ -458,7 +430,6 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         shell = DiamondShell(args.project, args.config)
         return {"shell": True, "project": shell.project_root}, 0
     return {"events": [event.to_dict() for event in store.events(args.task_id)]}, 0
-
 
 def _emit(result: dict[str, Any], exit_code: int, json_mode: bool) -> None:
     if json_mode:

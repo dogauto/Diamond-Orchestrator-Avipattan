@@ -200,8 +200,12 @@ def _author(ledger: EventStore, snapshot: WorkflowSnapshot, identity: dict[str, 
 
 def _verified(snapshot: WorkflowSnapshot, records: tuple[EvidenceRecord, ...], active_artifacts: list[Any], role: Role) -> str:
     verification = _one(records, "workflow_verification")
-    data = _object(parse_canonical_json(verification.payload_json), {"candidate_digest", "artifacts", "passed",
-        "missing_artifacts", "tests_digest", "failure_packet"}, "workflow verification")
+    verification_payload = parse_canonical_json(verification.payload_json)
+    base_fields = {"candidate_digest", "artifacts", "passed", "missing_artifacts", "tests_digest", "failure_packet"}
+    epistemic_fields = {"provider_evidence_id", "tests_evidence_id", "epistemic_assertions", "epistemic_assessment"}
+    expected_fields = base_fields | (epistemic_fields if type(verification_payload) is dict
+                                     and "epistemic_assessment" in verification_payload else set())
+    data = _object(verification_payload, expected_fields, "workflow verification")
     candidate = digest_text(snapshot.manifest_json)
     if data["candidate_digest"] != candidate or data["passed"] is not True or data["missing_artifacts"] != [] or data["failure_packet"] is not None:
         raise ExecutionGuardError("workflow verification must pass for the exact final candidate")
@@ -209,6 +213,12 @@ def _verified(snapshot: WorkflowSnapshot, records: tuple[EvidenceRecord, ...], a
     if canonical_json(data["artifacts"]) != canonical_json(active_artifacts):
         raise ValidationError("workflow verification does not retain the active publication artifacts")
     report = _one(records, "required_tests")
+    if "tests_evidence_id" in data and data["tests_evidence_id"] != report.evidence_id:
+        raise ExecutionGuardError("workflow verification cites a different required_tests receipt")
+    if "provider_evidence_id" in data:
+        provider_record = _one(records, "provider_result")
+        if data["provider_evidence_id"] != provider_record.evidence_id:
+            raise ExecutionGuardError("workflow verification cites a different provider result")
     tests = _object(parse_canonical_json(report.payload_json), {"phase", "candidate_digest", "tests", "passed"}, "required tests")
     phase = "post-build" if role is Role.BUILDER else "post-fix"
     if tests["phase"] != phase or tests["candidate_digest"] != candidate or tests["passed"] is not True or data["tests_digest"] != report.digest_sha256:
@@ -238,6 +248,19 @@ def _verified(snapshot: WorkflowSnapshot, records: tuple[EvidenceRecord, ...], a
         if sum(item.payload_json == canonical_json(expected_result) for item in results) != 1 or sum(
                 item.payload_json == canonical_json(expected_launch) for item in launches) != 1:
             raise ExecutionGuardError("aggregate tests do not match actual individual test evidence")
+    if "epistemic_assessment" in data:
+        from .paradox import EpistemicEvidence, EpistemicState, assess_evidence
+        assessment = data["epistemic_assessment"]
+        assertions = tuple(EpistemicEvidence.from_dict(item) for item in data["epistemic_assertions"])
+        replayed = assess_evidence(assessment["proposition_id"], candidate, assertions,
+                                   assessment["evaluated_at"])
+        if replayed.to_dict() != assessment or not assertions:
+            raise ExecutionGuardError("workflow epistemic assessment does not replay from retained evidence")
+        if (replayed.current_state is not EpistemicState.SUPPORTED
+                or replayed.verified_state is not EpistemicState.SUPPORTED
+                or assertions[0].acquisition_root != report.evidence_id
+                or assertions[0].payload_digest != report.digest_sha256):
+            raise ExecutionGuardError("workflow epistemic assessment does not authorize candidate verification")
     return verification.evidence_id
 
 
@@ -288,13 +311,18 @@ def _history(ledger: EventStore, snapshot: WorkflowSnapshot) -> tuple[list[Any],
             latest.update(artifacts)
             manifest, publication = after, data["artifacts"]
         elif event == "FINISHED":
-            data = _object(payload, {"passed", "manifest_json", "failure", "detail"}, "workflow finish")
+            finish_fields = {"passed", "manifest_json", "failure", "detail"}
+            if type(payload) is dict and "verification_evidence_id" in payload:
+                finish_fields.add("verification_evidence_id")
+            data = _object(payload, finish_fields, "workflow finish")
             if publication is None or data["manifest_json"] != canonical_json(manifest):
                 raise ValidationError("workflow finish has no authorized published candidate")
             if row["revision"] == snapshot.revision:
                 if identity != {"task_id": snapshot.active_task_id, "attempt_id": snapshot.active_attempt_id} or data["passed"] is not True:
                     raise ValidationError("verified workflow must identify its actual last active author")
                 verification_id = _verified(snapshot, records, publication, role)
+                if data.get("verification_evidence_id", verification_id) != verification_id:
+                    raise ValidationError("workflow finish cites a different verification evidence record")
             identity = None
         else:
             raise ExecutionGuardError("component history contains an unverified workflow event")
